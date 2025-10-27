@@ -16,6 +16,9 @@ from matplotlib.backends.backend_pdf import PdfPages
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 from datetime import datetime
 import textwrap
+import os
+import multiprocessing
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
 import openseespy.opensees as ops
 
 # Constantes de maquetación A4 con márgenes específicos
@@ -39,6 +42,14 @@ SUBHEADER_GAP = 0.050
 FOOTER_OFFSET = 0.018
 PAGE_NUMBER_OFFSET = 0.085
 
+
+@contextmanager
+def suppress_opensees_output():
+    """Oculta la salida estándar y de error de OpenSees mientras se ejecutan rutinas ruidosas."""
+    with open(os.devnull, 'w') as devnull:
+        with redirect_stdout(devnull), redirect_stderr(devnull):
+            yield
+
 FIGURE_CAPTION_GAP = 0.16
 TABLE_CAPTION_GAP = 0.006
 
@@ -46,9 +57,34 @@ BEAM_SUMMARY_ROWS_PER_PAGE = 12
 COLUMN_SUMMARY_ROWS_PER_PAGE = 14
 BEAM_SECTION_EXTRA_STEPS = 8
 
+MIN_COLUMN_DIM = 0.30  # m
+MIN_BEAM_BASE = 0.30   # m
+MAX_BEAM_DEPTH_FACTOR = 2.0  # h <= 2·b
+
 PAGE_HEADER_Y = PAGE_TOP - HEADER_OFFSET
 PAGE_SUBHEADER_Y = max(PAGE_BOTTOM + FOOTER_OFFSET, PAGE_HEADER_Y - SUBHEADER_GAP)
 PAGE_FOOTER_Y = PAGE_BOTTOM + FOOTER_OFFSET
+
+PARALLEL_LOAD_CASES = True
+PARALLEL_WORKERS = 6
+
+MODAL_SOLVER_CONFIGS = [
+    ('ProfileSPD', 'RCM', 'Plain'),
+    ('BandGeneral', 'RCM', 'Plain'),
+    ('FullGeneral', 'RCM', 'Plain'),
+]
+
+g_grav = 9.80665  # m/s2
+kN_TO_TON = 1.0 / g_grav  # 1 kN = 0.10197 toneladas-fuerza
+TON_TO_KN = 1.0 / kN_TO_TON
+
+KGCM2_TO_MPA = 0.0980665
+KGCM2_TO_KNM2 = 98.0665
+MPA_TO_KGF_CM2 = 1.0 / KGCM2_TO_MPA
+
+FC_KG_CM2 = 280.0
+FY_KG_CM2 = 4200.0
+ES_KG_CM2 = 2.1e6
 
 
 def apply_page_margins(fig):
@@ -187,18 +223,21 @@ def page_spectrum(modal_x, modal_y):
 
 # ------------------ PARÁMETROS EDITABLES ------------------
 # Discretización
-nx, ny, nz = 1, 1, 7                       # vanos X, vanos Y, pisos
+nx, ny, nz = 3, 3, 1                       # vanos X, vanos Y, pisos
 Lx_spans = 5                # len = nx
 Ly_spans = 6.0                             # escalar -> se replica ny veces
-H_levels = 3                     # len = nz
+H_levels = 3.5                     # len = nz
 
-# Cargas de piso (kN/m2)
+# Cargas de piso (t/m² → convertidas a kN/m²)
 gamma_conc = 24.0                           # peso específico hormigón ~24 kN/m3
 t_losa     = 0.2                          # espesor de losa (m)
 q_losa     = gamma_conc * t_losa            # kN/m2 (peso propio de losa)
-q_acab     = 1.00                           # acabados (ajusta)
-q_tabiq    = 1.00                           # tabiquería distribuida (ajusta)
-q_viva     = 2.00                           # E.020 (vivienda por defecto). Cambia según uso real.
+q_acab_ton_m2  = 0.10                       # acabados (ajusta) [t/m²]
+q_tabiq_ton_m2 = 0.10                       # tabiquería distribuida (ajusta) [t/m²]
+q_viva_ton_m2  = 0.50                       # E.020 (vivienda por defecto). Cambia según uso real. [t/m²]
+q_acab     = q_acab_ton_m2 * TON_TO_KN
+q_tabiq    = q_tabiq_ton_m2 * TON_TO_KN
+q_viva     = q_viva_ton_m2 * TON_TO_KN
 
 # Por si cada nivel tiene uso distinto: acepta escalar o lista len=nz
 qv_levels  = q_viva                         # carga viva por nivel
@@ -208,19 +247,22 @@ qd_extra   = q_acab + q_tabiq + q_losa      # DL de piso adicional (sin vigas/co
 loaded_levels = list(range(1, nz+1))        # [1..nz]
 
 # Secciónes (para modelo y dibujo)
-E, nu = 25e6, 0.20
+E = ES_KG_CM2 * KGCM2_TO_KNM2
+nu = 0.20
 G      = E/(2*(1+nu))
 
-# Columnas (sección rectangular b×h) — para 3D
-sec_col_b, sec_col_h = 0.35, 0.35          # (b local y, h local z)
-sec_col_plan = (0.35, 0.35)                # (bx, by) en planta
+# Columnas (sección rectangular b×h) — valores base para el modelo elástico
+sec_col_b = max(MIN_COLUMN_DIM, 0.30)      # (b local y)
+sec_col_h = sec_col_b                      # columna cuadrada inicial
+sec_col_plan = (sec_col_b, sec_col_b)      # (bx, by) en planta
 Acol  = sec_col_b*sec_col_h
 Iycol = sec_col_b*sec_col_h**3/12
 Izcol = sec_col_h*sec_col_b**3/12
 Jcol  = 1e-3
 
-# Vigas (rectangular b×h)
-sec_beam_b, sec_beam_h = 0.30, 0.50
+# Vigas (rectangular b×h) — dimensiones base del modelo
+sec_beam_b = max(MIN_BEAM_BASE, 0.30)
+sec_beam_h = max(sec_beam_b, 0.50)
 Abeam  = sec_beam_b*sec_beam_h
 Iybeam = sec_beam_b*sec_beam_h**3/12
 Izbeam = sec_beam_h*sec_beam_b**3/12
@@ -230,40 +272,38 @@ Jbeam  = 1e-3
 beam_plan_width = 0.25
 
 # Diseño de columnas (materiales y refuerzo)
-fc_col = 28.0          # MPa
-fy_col = 420.0         # MPa
-Es_col = 200000.0      # MPa
+fc_col = FC_KG_CM2 * KGCM2_TO_MPA
+fy_col = FY_KG_CM2 * KGCM2_TO_MPA
+Es_col = ES_KG_CM2 * KGCM2_TO_MPA
 clear_cover_col = 0.04 # m (cara de concreto a estribo)
 stirrup_diam = 0.010   # m
 phi_axial_col = 0.65   # factor resistencia para columna arriostrada
 eps_cu = 0.003
 
 column_bar_catalog = {
-    'N3': {'area': 0.71e-4, 'diam': 0.0095},
-    'N4': {'area': 1.29e-4, 'diam': 0.0127},
-    'N5': {'area': 1.99e-4, 'diam': 0.0160},
-    'N6': {'area': 2.84e-4, 'diam': 0.0190},
-    'N8': {'area': 5.10e-4, 'diam': 0.0254},
-    'N11': {'area': 10.06e-4, 'diam': 0.0350},
+    '5/8"': {'area': 1.9793260902246008e-04, 'diam': 0.015875},
+    '3/4"': {'area': 2.8502295699234253e-04, 'diam': 0.01905},
+    '1"': {'area': 5.067074790974977e-04, 'diam': 0.0254},
 }
 
-column_bar_order = ['N4', 'N5', 'N6', 'N8', 'N11']
+column_bar_order = ['5/8"', '3/4"', '1"']
 column_bar_index = {label: idx for idx, label in enumerate(column_bar_order)}
 column_pattern = {
     'n_int_y': 3,
     'n_int_x': 1,
 }
 column_default_bar_sizes = {
-    'corner': 'N6',
-    'face_y': 'N5',
-    'face_x': 'N5',
+    'corner': '3/4"',
+    'face_y': '5/8"',
+    'face_x': '5/8"',
 }
 column_section_increment = 0.05  # m
 column_section_max_steps = 4
+column_section_extra_steps = 8
 
 # Diseño de vigas (materiales y opciones de refuerzo)
-fc_beam = 28.0         # MPa
-fy_beam = 420.0        # MPa
+fc_beam = FC_KG_CM2 * KGCM2_TO_MPA
+fy_beam = FY_KG_CM2 * KGCM2_TO_MPA
 phi_flex_beam = 0.90   # ACI 318 flexión controlada
 clear_cover_beam = 0.04    # m
 stirrup_diam_beam = 0.010  # m
@@ -273,10 +313,9 @@ beam_section_depth_steps = 3
 beam_section_width_steps = 2
 
 beam_bar_sizes = {
-    'N4': 0.0127,
-    'N5': 0.0159,
-    'N6': 0.0190,
-    'N8': 0.0254,
+    '5/8"': 0.015875,
+    '3/4"': 0.01905,
+    '1"': 0.0254,
 }
 beam_bar_order = list(beam_bar_sizes.keys())
 beam_bar_index = {label: idx for idx, label in enumerate(beam_bar_order)}
@@ -330,6 +369,8 @@ Lx = as_list(Lx_spans, nx)
 Ly = as_list(Ly_spans, ny)
 H  = as_list(H_levels, nz)
 qv = as_list(qv_levels, nz)   # viva por nivel
+if qv and nz >= 1:
+    qv[-1] = 0.0
 
 X = np.cumsum([0.0] + Lx)
 Y = np.cumsum([0.0] + Ly)
@@ -339,198 +380,212 @@ def node_id(ix, iy, iz):
     return 1 + ix + (nx+1)*iy + (nx+1)*(ny+1)*iz
 
 def tributary_width_X_row(iy):
-    # para viga // X en fila iy → ancho tributario en Y
-    dy_left  = (Y[iy]   - Y[iy-1]) if iy > 0   else (Y[1]-Y[0])
-    dy_right = (Y[iy+1] - Y[iy])   if iy < ny  else (Y[ny]-Y[ny-1])
-    return 0.5*(dy_left + dy_right)
+    """Ancho tributario en Y para la viga paralela a X ubicada en la fila iy."""
+    if ny == 0:
+        return 0.0
+    if iy == 0:
+        return 0.5 * (Y[1] - Y[0])
+    if iy == ny:
+        return 0.5 * (Y[ny] - Y[ny-1])
+    dy_left = Y[iy] - Y[iy-1]
+    dy_right = Y[iy+1] - Y[iy]
+    return 0.5 * (dy_left + dy_right)
+
 
 def tributary_width_Y_col(ix):
-    # para viga // Y en columna ix → ancho tributario en X
-    dx_left  = (X[ix]   - X[ix-1]) if ix > 0   else (X[1]-X[0])
-    dx_right = (X[ix+1] - X[ix])   if ix < nx  else (X[nx]-X[nx-1])
-    return 0.5*(dx_left + dx_right)
+    """Ancho tributario en X para la viga paralela a Y ubicada en la columna ix."""
+    if nx == 0:
+        return 0.0
+    if ix == 0:
+        return 0.5 * (X[1] - X[0])
+    if ix == nx:
+        return 0.5 * (X[nx] - X[nx-1])
+    dx_left = X[ix] - X[ix-1]
+    dx_right = X[ix+1] - X[ix]
+    return 0.5 * (dx_left + dx_right)
 
-# ------------------ MODELO OPENSEES ------------------
-ops.wipe()
-ops.model('basic','-ndm',3,'-ndf',6)
+def build_opensees_model():
+    global columns, beamsX, beamsY, beam_tags
+    global w_dead_map, w_live_map, w_total_map, beam_zero_map
+    global column_dead_loads, floor_master, floor_mass_summary
+    global total_mass, total_weight, beam_lengths
 
-# Nodos
-for iz in range(nz+1):
-    for iy in range(ny+1):
-        for ix in range(nx+1):
-            ops.node(node_id(ix,iy,iz), X[ix], Y[iy], Z[iz])
+    ops.wipe()
+    ops.model('basic', '-ndm', 3, '-ndf', 6)
 
-# Apoyos base
-for iy in range(ny+1):
-    for ix in range(nx+1):
-        ops.fix(node_id(ix,iy,0), *base_fix)
+    for iz in range(nz + 1):
+        for iy in range(ny + 1):
+            for ix in range(nx + 1):
+                ops.node(node_id(ix, iy, iz), X[ix], Y[iy], Z[iz])
 
-# Transformaciones
-ops.geomTransf('Linear', 1, 0,0,1)  # vigas (z local = Z global)
-ops.geomTransf('Linear', 2, 0,1,0)  # columnas
+    for iy in range(ny + 1):
+        for ix in range(nx + 1):
+            ops.fix(node_id(ix, iy, 0), *base_fix)
 
-# Elementos
-eleTag = 1
-columns = []   # (ele, ix, iy, iz)  iz = nivel superior (entre iz-1 → iz)
-beamsX  = []   # (ele, iz, iy, ix)
-beamsY  = []   # (ele, iz, ix, iy)
+    ops.geomTransf('Linear', 1, 0, 0, 1)
+    ops.geomTransf('Linear', 2, 0, 1, 0)
 
-# Columnas
-for iz in range(1, nz+1):
-    for iy in range(ny+1):
-        for ix in range(nx+1):
-            nd_i = node_id(ix,iy,iz-1)
-            nd_j = node_id(ix,iy,iz)
-            ops.element('elasticBeamColumn', eleTag, nd_i, nd_j,
-                        Acol, E, G, Jcol, Iycol, Izcol, 2)
-            columns.append((eleTag, ix, iy, iz))
-            eleTag += 1
+    eleTag = 1
+    columns = []
+    beamsX = []
+    beamsY = []
 
-# Vigas X
-for iz in range(1, nz+1):
-    for iy in range(ny+1):
-        for ix in range(nx):
-            nd_i = node_id(ix,   iy, iz)
-            nd_j = node_id(ix+1, iy, iz)
-            ops.element('elasticBeamColumn', eleTag, nd_i, nd_j,
-                        Abeam, E, G, Jbeam, Iybeam, Izbeam, 1)
-            beamsX.append((eleTag, iz, iy, ix))
-            eleTag += 1
+    for iz in range(1, nz + 1):
+        for iy in range(ny + 1):
+            for ix in range(nx + 1):
+                nd_i = node_id(ix, iy, iz - 1)
+                nd_j = node_id(ix, iy, iz)
+                ops.element('elasticBeamColumn', eleTag, nd_i, nd_j,
+                            Acol, E, G, Jcol, Iycol, Izcol, 2)
+                columns.append((eleTag, ix, iy, iz))
+                eleTag += 1
 
-# Vigas Y
-for iz in range(1, nz+1):
-    for ix in range(nx+1):
-        for iy in range(ny):
-            nd_i = node_id(ix, iy,   iz)
-            nd_j = node_id(ix, iy+1, iz)
-            ops.element('elasticBeamColumn', eleTag, nd_i, nd_j,
-                        Abeam, E, G, Jbeam, Iybeam, Izbeam, 1)
-            beamsY.append((eleTag, iz, ix, iy))
-            eleTag += 1
+    for iz in range(1, nz + 1):
+        for iy in range(ny + 1):
+            for ix in range(nx):
+                nd_i = node_id(ix, iy, iz)
+                nd_j = node_id(ix + 1, iy, iz)
+                ops.element('elasticBeamColumn', eleTag, nd_i, nd_j,
+                            Abeam, E, G, Jbeam, Iybeam, Izbeam, 1)
+                beamsX.append((eleTag, iz, iy, ix))
+                eleTag += 1
 
-# ------------------ CARGAS BASE, DIAFRAGMA RÍGIDO Y MASAS ------------------
-g_grav = 9.80665  # m/s2
-kN_TO_TON = 1.0 / 9.80665  # 1 kN = 0.10197 toneladas-fuerza
-TON_TO_KN = 1.0 / kN_TO_TON
+    for iz in range(1, nz + 1):
+        for ix in range(nx + 1):
+            for iy in range(ny):
+                nd_i = node_id(ix, iy, iz)
+                nd_j = node_id(ix, iy + 1, iz)
+                ops.element('elasticBeamColumn', eleTag, nd_i, nd_j,
+                            Abeam, E, G, Jbeam, Iybeam, Izbeam, 1)
+                beamsY.append((eleTag, iz, ix, iy))
+                eleTag += 1
 
-# Peso propio de vigas (lineal) y mapas de carga por caso
-w_self_beam = gamma_conc * Abeam  # kN/m
-beam_tags = [ele for (ele, _, _, _) in beamsX] + [ele for (ele, _, _, _) in beamsY]
-w_dead_map = {}
-w_live_map = {}
-for (ele, iz, iy, ix) in beamsX:
-    trib = tributary_width_X_row(iy)
-    w_dead = w_self_beam
-    w_live = 0.0
-    if iz in loaded_levels:
-        w_dead += qd_extra * trib
-        w_live += qv[iz-1] * trib
-    w_dead_map[ele] = w_dead
-    w_live_map[ele] = w_live
-for (ele, iz, ix, iy) in beamsY:
-    trib = tributary_width_Y_col(ix)
-    w_dead = w_self_beam
-    w_live = 0.0
-    if iz in loaded_levels:
-        w_dead += qd_extra * trib
-        w_live += qv[iz-1] * trib
-    w_dead_map[ele] = w_dead
-    w_live_map[ele] = w_live
-w_total_map = {ele: w_dead_map.get(ele, 0.0) + w_live_map.get(ele, 0.0) for ele in beam_tags}
-beam_zero_map = {ele: 0.0 for ele in beam_tags}
+    w_self_beam = gamma_conc * Abeam
+    load_shares = 0
+    if nx > 0:
+        load_shares += 1
+    if ny > 0:
+        load_shares += 1
+    if load_shares <= 0:
+        load_shares = 1
+    qd_line = qd_extra / load_shares
+    qv_share_levels = [val / load_shares for val in qv] if qv else []
+    beam_tags = [ele for (ele, _, _, _) in beamsX] + [ele for (ele, _, _, _) in beamsY]
+    w_dead_map = {}
+    w_live_map = {}
+    for (ele, iz, iy, ix) in beamsX:
+        trib = tributary_width_X_row(iy)
+        w_dead = w_self_beam
+        w_live = 0.0
+        if iz in loaded_levels:
+            w_dead += qd_line * trib
+            if qv_share_levels and (iz - 1) < len(qv_share_levels):
+                w_live += qv_share_levels[iz - 1] * trib
+        w_dead_map[ele] = w_dead
+        w_live_map[ele] = w_live
+    for (ele, iz, ix, iy) in beamsY:
+        trib = tributary_width_Y_col(ix)
+        w_dead = w_self_beam
+        w_live = 0.0
+        if iz in loaded_levels:
+            w_dead += qd_line * trib
+            if qv_share_levels and (iz - 1) < len(qv_share_levels):
+                w_live += qv_share_levels[iz - 1] * trib
+        w_dead_map[ele] = w_dead
+        w_live_map[ele] = w_live
+    w_total_map = {ele: w_dead_map.get(ele, 0.0) + w_live_map.get(ele, 0.0) for ele in beam_tags}
+    beam_zero_map = {ele: 0.0 for ele in beam_tags}
 
-# Peso propio de columnas como carga nodal (nivel superior)
-column_dead_loads = {}
-for (ele, ix, iy, iz) in columns:
-    nd_j = node_id(ix, iy, iz)
-    Lc = Z[iz] - Z[iz-1]
-    w_self_col = gamma_conc * Acol
-    P_col = w_self_col * Lc
-    column_dead_loads[nd_j] = column_dead_loads.get(nd_j, 0.0) + P_col
+    column_dead_loads = {}
+    for (ele, ix, iy, iz) in columns:
+        nd_j = node_id(ix, iy, iz)
+        Lc = Z[iz] - Z[iz - 1]
+        w_self_col = gamma_conc * Acol
+        P_col = w_self_col * Lc
+        column_dead_loads[nd_j] = column_dead_loads.get(nd_j, 0.0) + P_col
 
-# Nodos maestros del diafragma rígido (uno por nivel)
-floor_area = X[-1] * Y[-1]
-x_cg = 0.5 * X[-1]
-y_cg = 0.5 * Y[-1]
-floor_master = {}
-node_tag_counter = node_id(nx, ny, nz)
-for iz in range(1, nz+1):
-    node_tag_counter += 1
-    master_tag = node_tag_counter
-    ops.node(master_tag, x_cg, y_cg, Z[iz])
-    ops.fix(master_tag, 0, 0, 1, 1, 1, 0)
-    floor_master[iz] = master_tag
-    for iy in range(ny+1):
-        for ix in range(nx+1):
-            slave = node_id(ix, iy, iz)
-            ops.equalDOF(master_tag, slave, 1, 2, 6)
+    floor_area = X[-1] * Y[-1]
+    x_cg = 0.5 * X[-1]
+    y_cg = 0.5 * Y[-1]
+    floor_master = {}
+    node_tag_counter = node_id(nx, ny, nz)
+    for iz in range(1, nz + 1):
+        node_tag_counter += 1
+        master_tag = node_tag_counter
+        ops.node(master_tag, x_cg, y_cg, Z[iz])
+        ops.fix(master_tag, 0, 0, 1, 1, 1, 0)
+        floor_master[iz] = master_tag
+        for iy in range(ny + 1):
+            for ix in range(nx + 1):
+                slave = node_id(ix, iy, iz)
+                ops.equalDOF(master_tag, slave, 1, 2, 6)
 
-# Masas concentradas por piso (kg equivalentes en kN*s^2/m)
-floor_mass_data = {iz: {'mass': 0.0, 'Jz': 0.0} for iz in range(1, nz+1)}
-radius_sq_plate = (X[-1]**2 + Y[-1]**2) / 12.0
+    floor_mass_data = {iz: {'mass': 0.0, 'Jz': 0.0} for iz in range(1, nz + 1)}
+    radius_sq_plate = (X[-1] ** 2 + Y[-1] ** 2) / 12.0
 
-def add_point_mass(level, mass, x, y):
-    if level not in floor_mass_data or mass <= 0.0:
-        return
-    r2 = (x - x_cg)**2 + (y - y_cg)**2
-    floor_mass_data[level]['mass'] += mass
-    floor_mass_data[level]['Jz'] += mass * r2
+    def add_point_mass(level, mass, x, y):
+        if level not in floor_mass_data or mass <= 0.0:
+            return
+        r2 = (x - x_cg) ** 2 + (y - y_cg) ** 2
+        floor_mass_data[level]['mass'] += mass
+        floor_mass_data[level]['Jz'] += mass * r2
 
-def add_uniform_plate_mass(level, mass):
-    if level not in floor_mass_data or mass <= 0.0:
-        return
-    floor_mass_data[level]['mass'] += mass
-    floor_mass_data[level]['Jz'] += mass * radius_sq_plate
+    def add_uniform_plate_mass(level, mass):
+        if level not in floor_mass_data or mass <= 0.0:
+            return
+        floor_mass_data[level]['mass'] += mass
+        floor_mass_data[level]['Jz'] += mass * radius_sq_plate
 
-# Cargas de piso (DL + ψ*LL)
-for iz in range(1, nz+1):
-    if iz in loaded_levels:
-        dead_mass = qd_extra * floor_area / g_grav
-        live_mass = psi_live * qv[iz-1] * floor_area / g_grav
-        add_uniform_plate_mass(iz, dead_mass + live_mass)
+    for iz in range(1, nz + 1):
+        if iz in loaded_levels:
+            dead_mass = qd_extra * floor_area / g_grav
+            live_mass = psi_live * qv[iz - 1] * floor_area / g_grav
+            add_uniform_plate_mass(iz, dead_mass + live_mass)
 
-# Masa de vigas (peso propio)
-mass_per_length_beam = w_self_beam / g_grav
-for (ele, iz, iy, ix) in beamsX:
-    L = X[ix+1] - X[ix]
-    m = mass_per_length_beam * L
-    xc = 0.5 * (X[ix] + X[ix+1])
-    yc = Y[iy]
-    add_point_mass(iz, m, xc, yc)
-for (ele, iz, ix, iy) in beamsY:
-    L = Y[iy+1] - Y[iy]
-    m = mass_per_length_beam * L
-    xc = X[ix]
-    yc = 0.5 * (Y[iy] + Y[iy+1])
-    add_point_mass(iz, m, xc, yc)
+    mass_per_length_beam = w_self_beam / g_grav
+    for (ele, iz, iy, ix) in beamsX:
+        L = X[ix + 1] - X[ix]
+        m = mass_per_length_beam * L
+        xc = 0.5 * (X[ix] + X[ix + 1])
+        yc = Y[iy]
+        add_point_mass(iz, m, xc, yc)
+    for (ele, iz, ix, iy) in beamsY:
+        L = Y[iy + 1] - Y[iy]
+        m = mass_per_length_beam * L
+        xc = X[ix]
+        yc = 0.5 * (Y[iy] + Y[iy + 1])
+        add_point_mass(iz, m, xc, yc)
 
-# Masa de columnas (mitad a cada extremo)
-mass_per_length_col = gamma_conc * Acol / g_grav
-for (ele, ix, iy, iz) in columns:
-    Lc = Z[iz] - Z[iz-1]
-    m = mass_per_length_col * Lc
-    share = 0.5 * m
-    x = X[ix]; y = Y[iy]
-    add_point_mass(iz, share, x, y)
-    if iz-1 >= 1:
-        add_point_mass(iz-1, share, x, y)
+    mass_per_length_col = gamma_conc * Acol / g_grav
+    for (ele, ix, iy, iz) in columns:
+        Lc = Z[iz] - Z[iz - 1]
+        m = mass_per_length_col * Lc
+        share = 0.5 * m
+        x = X[ix]
+        y = Y[iy]
+        add_point_mass(iz, share, x, y)
+        if iz - 1 >= 1:
+            add_point_mass(iz - 1, share, x, y)
 
-floor_mass_summary = {}
-total_mass = 0.0
-for iz, data in floor_mass_data.items():
-    mass = data['mass']
-    Jz = data['Jz']
-    node_tag = floor_master[iz]
-    ops.mass(node_tag, mass, mass, 0.0, 0.0, 0.0, Jz)
-    floor_mass_summary[iz] = {'node': node_tag, 'mass': mass, 'Jz': Jz}
-    total_mass += mass
-total_weight = total_mass * g_grav
+    floor_mass_summary = {}
+    total_mass = 0.0
+    for iz, data in floor_mass_data.items():
+        mass = data['mass']
+        Jz = data['Jz']
+        node_tag = floor_master[iz]
+        ops.mass(node_tag, mass, mass, 0.0, 0.0, 0.0, Jz)
+        floor_mass_summary[iz] = {'node': node_tag, 'mass': mass, 'Jz': Jz}
+        total_mass += mass
+    total_weight = total_mass * g_grav
 
-beam_lengths = {}
-for (ele, iz, iy, ix) in beamsX:
-    beam_lengths[ele] = X[ix+1] - X[ix]
-for (ele, iz, ix, iy) in beamsY:
-    beam_lengths[ele] = Y[iy+1] - Y[iy]
+    beam_lengths = {}
+    for (ele, iz, iy, ix) in beamsX:
+        beam_lengths[ele] = X[ix + 1] - X[ix]
+    for (ele, iz, ix, iy) in beamsY:
+        beam_lengths[ele] = Y[iy + 1] - Y[iy]
+
+    run_load_case.counter = 100
+
 
 # ------------------ FUNCIONES DE ANÁLISIS ------------------
 def spectral_c_e030(T):
@@ -647,6 +702,44 @@ def run_load_case(beam_w_map, column_loads=None, seismic_loads=None, direction=N
     return results
 run_load_case.counter = 100
 
+
+def _load_case_worker(payload):
+    case_name, beam_map, column_loads, seismic_loads, direction = payload
+    build_opensees_model()
+    result = run_load_case(beam_map, column_loads=column_loads,
+                           seismic_loads=seismic_loads, direction=direction)
+    return case_name, result
+
+
+def solve_load_cases(load_case_specs, processes=None):
+    if processes is None:
+        processes = PARALLEL_WORKERS
+    processes = max(1, int(processes))
+    use_parallel = PARALLEL_LOAD_CASES and processes > 1 and len(load_case_specs) > 1
+
+    if not use_parallel:
+        return {
+            name: run_load_case(beam_map, column_loads=column_loads,
+                                seismic_loads=seismic_loads, direction=direction)
+            for (name, beam_map, column_loads, seismic_loads, direction) in load_case_specs
+        }
+
+    start_method = 'spawn'
+    if hasattr(multiprocessing, 'get_start_method'):
+        current = multiprocessing.get_start_method(allow_none=True)
+        if current:
+            start_method = current
+        elif hasattr(multiprocessing, 'set_start_method'):
+            try:
+                multiprocessing.set_start_method('spawn')
+            except RuntimeError:
+                start_method = multiprocessing.get_start_method()
+
+    ctx = multiprocessing.get_context(start_method)
+    with ctx.Pool(processes) as pool:
+        results = pool.map(_load_case_worker, load_case_specs)
+    return {name: data for (name, data) in results}
+
 def hermite_moment_diagram(L, Mi, Mj, Vi, Vj, npts=401):
     if L <= 0.0:
         x = np.zeros(npts)
@@ -672,8 +765,8 @@ def build_beam_rebar_options():
     options = []
     for size, diam in beam_bar_sizes.items():
         area_bar = 0.25 * np.pi * diam**2
-        for count in range(2, 7):
-            label = f"{count}{size}"
+        for count in range(2, 9):
+            label = f"{count}Ø{size}"
             options.append({
                 'label': label,
                 'size': size,
@@ -700,7 +793,10 @@ def build_beam_option_sets(options, order, index_map):
         if labels not in seen:
             unique.append(labels)
             seen.add(labels)
-    unique.sort(key=lambda labels: (max(index_map[lbl] for lbl in labels), len(labels)))
+    unique.sort(key=lambda labels: (
+        max(index_map[lbl] for lbl in labels),
+        -len(labels)
+    ))
     options_by_set = {labels: [opt for opt in options if opt['size'] in labels] for labels in unique}
     return unique, options_by_set
 
@@ -708,16 +804,25 @@ def build_beam_option_sets(options, order, index_map):
 beam_allowed_size_sets, beam_options_by_size_set = build_beam_option_sets(
     beam_rebar_options, beam_bar_order, beam_bar_index)
 
-MPA_TO_KGF_CM2 = 10.197162129779
-
-
 def generate_column_section_candidates(base_b, base_h, increment, max_steps):
+    base_b = max(base_b, MIN_COLUMN_DIM)
+    base_h = max(base_h, MIN_COLUMN_DIM)
     base = round(max(base_b, base_h), 4)
     dims = []
     for step in range(max_steps + 1):
         size = round(base + step * increment, 4)
         dims.append((size, size))
     return dims
+
+
+def build_column_level_groups(n_levels, group_size=3):
+    groups = []
+    level = 1
+    while level <= n_levels:
+        end = min(level + group_size - 1, n_levels)
+        groups.append(list(range(level, end + 1)))
+        level = end + 1
+    return groups
 
 
 def column_total_area(pattern, sizes):
@@ -732,32 +837,63 @@ def generate_column_rebar_combos(order, base_sizes, pattern):
     start_face_y = order.index(base_sizes['face_y']) if base_sizes['face_y'] in order else 0
     start_face_x = order.index(base_sizes['face_x']) if base_sizes['face_x'] in order else 0
 
+    max_face_steps = len(order) - min(start_face_y, start_face_x)
     combos = []
-    for idx_corner in range(start_corner, len(order)):
-        for idx_y in range(start_face_y, len(order)):
-            for idx_x in range(start_face_x, len(order)):
-                sizes = {
-                    'corner': order[idx_corner],
-                    'face_y': order[idx_y],
-                    'face_x': order[idx_x]
-                }
-                if not consecutive_diameter_ok(sizes.values(), column_bar_index):
-                    continue
-                combos.append((column_total_area(pattern, sizes), sizes))
-    combos.sort(key=lambda item: (item[0],
-                                  column_bar_catalog[item[1]['corner']]['diam'],
-                                  column_bar_catalog[item[1]['face_y']]['diam'],
-                                  column_bar_catalog[item[1]['face_x']]['diam']))
-    return [sizes for (_, sizes) in combos]
+    for delta_corner in range(len(order) - start_corner):
+        idx_corner = start_corner + delta_corner
+        for delta_face in range(max_face_steps):
+            idx_y = start_face_y + delta_face
+            idx_x = start_face_x + delta_face
+            if idx_y >= len(order) or idx_x >= len(order):
+                break
+            sizes = {
+                'corner': order[idx_corner],
+                'face_y': order[idx_y],
+                'face_x': order[idx_x]
+            }
+            if not consecutive_diameter_ok(sizes.values(), column_bar_index):
+                continue
+            combos.append((
+                (idx_corner - start_corner, idx_y - start_face_y),
+                column_total_area(pattern, sizes),
+                sizes
+            ))
+    combos.sort(key=lambda item: (item[0], item[1]))
+    return [sizes for (_, _, sizes) in combos]
 
 
 def generate_beam_section_candidates(base_b, base_h, increment, width_steps, depth_steps):
     dims = set()
+    base_b = max(base_b, MIN_BEAM_BASE)
+    base_h = max(base_h, base_b)
     for ib in range(width_steps + 1):
         for ih in range(depth_steps + 1):
-            dims.add((round(base_b + ib * increment, 4),
-                      round(base_h + ih * increment, 4)))
+            b_val = round(base_b + ib * increment, 4)
+            h_val = round(base_h + ih * increment, 4)
+            if b_val < MIN_BEAM_BASE - 1e-9:
+                continue
+            if h_val > MAX_BEAM_DEPTH_FACTOR * b_val + 1e-9:
+                continue
+            dims.add((b_val, h_val))
     return sorted(dims, key=lambda item: (item[0] * item[1], item[0] + item[1]))
+
+
+def build_beam_level_groups(n_levels):
+    if n_levels <= 0:
+        return []
+    groups = []
+    first_group = [1]
+    if n_levels >= 2:
+        first_group.append(2)
+    groups.append(first_group)
+    level = 3
+    while level <= n_levels:
+        group = [level]
+        if level + 1 <= n_levels:
+            group.append(level + 1)
+        groups.append(group)
+        level += 2
+    return groups
 
 
 def evaluate_beam_section_candidates(Mu_pos, Mu_neg, candidates):
@@ -768,6 +904,8 @@ def evaluate_beam_section_candidates(Mu_pos, Mu_neg, candidates):
         section_best = None
         section_best_metric = np.inf
         section_best_spacing = False
+        section_ok_best = None
+        section_ok_score = None
         for size_set in beam_allowed_size_sets:
             size_options = beam_options_by_size_set.get(size_set, [])
             if not size_options:
@@ -780,12 +918,20 @@ def evaluate_beam_section_candidates(Mu_pos, Mu_neg, candidates):
                                              b_sec, h_sec,
                                              clear_cover_beam, stirrup_diam_beam,
                                              fc_beam, fy_beam, phi_flex_beam)
-            bottom_spacing = check_beam_spacing(bottom_design.get('option'), b_sec,
+            bottom_option = bottom_design.get('option')
+            top_option = top_design.get('option')
+            sizes_used = [opt['size'] for opt in (bottom_option, top_option) if opt]
+            if not consecutive_diameter_ok(sizes_used, beam_bar_index):
+                continue
+            bottom_spacing = check_beam_spacing(bottom_option, b_sec,
                                                 clear_cover_beam, stirrup_diam_beam)
-            top_spacing = check_beam_spacing(top_design.get('option'), b_sec,
+            top_spacing = check_beam_spacing(top_option, b_sec,
                                              clear_cover_beam, stirrup_diam_beam)
             spacing_ok = bottom_spacing['ok'] and top_spacing['ok']
             max_ratio = max(bottom_design['ratio'], top_design['ratio'])
+            steel_area = sum(opt['area'] for opt in (bottom_option, top_option) if opt)
+            size_union = tuple(sorted(set(sizes_used), key=lambda lbl: beam_bar_index[lbl]))
+            size_max_idx = max((beam_bar_index[lbl] for lbl in size_union), default=-1)
             candidate = {
                 'Mu_pos': Mu_pos,
                 'Mu_neg': Mu_neg,
@@ -794,17 +940,27 @@ def evaluate_beam_section_candidates(Mu_pos, Mu_neg, candidates):
                 'spacing': {'bottom': bottom_spacing, 'top': top_spacing},
                 'section': {'b': b_sec, 'h': h_sec},
                 'max_ratio': max_ratio,
-                'size_set': size_set
+                'size_set': size_union,
+                'steel_area': steel_area,
+                'size_max_idx': size_max_idx
             }
             candidate['ok'] = bottom_design['ok'] and top_design['ok'] and spacing_ok
             candidate['needs_resize'] = (
                 not candidate['ok'] or bottom_design.get('needs_resize') or top_design.get('needs_resize')
             )
             if candidate['ok']:
-                section_best = candidate
-                section_best_metric = max_ratio
-                section_best_spacing = spacing_ok
-                break
+                score = (steel_area, size_max_idx, -max_ratio)
+                if section_ok_best is None or score < section_ok_score:
+                    section_ok_best = candidate
+                    section_ok_score = score
+                if section_best is None or max_ratio < section_best_metric - 1e-6:
+                    section_best = candidate
+                    section_best_metric = max_ratio
+                    section_best_spacing = spacing_ok
+                elif abs(max_ratio - section_best_metric) <= 1e-6 and spacing_ok and not section_best_spacing:
+                    section_best = candidate
+                    section_best_spacing = True
+                continue
             if section_best is None or max_ratio < section_best_metric - 1e-6:
                 section_best = candidate
                 section_best_metric = max_ratio
@@ -812,6 +968,8 @@ def evaluate_beam_section_candidates(Mu_pos, Mu_neg, candidates):
             elif abs(max_ratio - section_best_metric) <= 1e-6 and spacing_ok and not section_best_spacing:
                 section_best = candidate
                 section_best_spacing = True
+        if section_ok_best is not None:
+            return section_ok_best, section_ok_best['max_ratio'], True
         if section_best is None:
             continue
         if section_best['ok']:
@@ -1169,16 +1327,47 @@ def compute_modal_forces(direction_label, dir_index):
     master_nodes = [floor_master[iz] for iz in sorted(floor_master)]
     if not master_nodes:
         return {'forces': {}, 'modes': [], 'base_shear': 0.0, 'total_mass_dir': 0.0}
-    ops.wipeAnalysis()
-    ops.system('FullGeneral')
-    ops.numberer('RCM')
-    ops.constraints('Plain')
+
     node_masses = {node: np.array(ops.nodeMass(node), dtype=float) for node in master_nodes}
     total_mass_dir = sum(node_masses[node][dir_index] for node in master_nodes)
+    if total_mass_dir <= 0.0:
+        for level, node in floor_master.items():
+            data = floor_mass_summary.get(level, {})
+            mass_val = max(data.get('mass', 0.0), 0.0)
+            Jz_val = max(data.get('Jz', 0.0), 0.0)
+            if mass_val > 0.0 or Jz_val > 0.0:
+                ops.mass(node, mass_val, mass_val, 0.0, 0.0, 0.0, Jz_val)
+        node_masses = {node: np.array(ops.nodeMass(node), dtype=float) for node in master_nodes}
+        total_mass_dir = sum(node_masses[node][dir_index] for node in master_nodes)
+    if total_mass_dir <= 0.0:
+        return {'forces': {}, 'modes': [], 'base_shear': 0.0, 'total_mass_dir': 0.0}
     target_modes = len(master_nodes) * 3
     if max_modal_modes is not None:
         target_modes = min(target_modes, max_modal_modes)
-    eigen_vals = ops.eigen('-fullGenLapack', target_modes)
+
+    eigen_vals = []
+    with suppress_opensees_output():
+        for modes_req in range(target_modes, 0, -1):
+            for system, numberer, constraints in MODAL_SOLVER_CONFIGS:
+                try:
+                    ops.wipeAnalysis()
+                    if system:
+                        ops.system(system)
+                    if numberer:
+                        ops.numberer(numberer)
+                    if constraints:
+                        ops.constraints(constraints)
+                    trial_vals = ops.eigen(modes_req)
+                except Exception:
+                    continue
+                if not trial_vals:
+                    continue
+                eigen_vals = list(trial_vals)
+                break
+            if eigen_vals:
+                break
+    if not eigen_vals:
+        return {'forces': {}, 'modes': [], 'base_shear': 0.0, 'total_mass_dir': total_mass_dir}
     modes = []
     for mode_idx, lam in enumerate(eigen_vals, start=1):
         if lam <= 0.0:
@@ -1236,641 +1425,789 @@ def compute_modal_forces(direction_label, dir_index):
     }
 
 # ------------------ CASOS DE CARGA BÁSICOS ------------------
-modal_X = compute_modal_forces('X', 0)
-modal_Y = compute_modal_forces('Y', 1)
-
-case_results = {}
-case_results['D'] = run_load_case(w_dead_map, column_loads=column_dead_loads)
-case_results['L'] = run_load_case(w_live_map)
-case_results['E_X_POS'] = run_load_case(beam_zero_map, seismic_loads=modal_X['forces'], direction='X')
-case_results['E_X_NEG'] = run_load_case(beam_zero_map, seismic_loads=scale_seismic_loads(modal_X['forces'], -1.0), direction='X')
-case_results['E_Y_POS'] = run_load_case(beam_zero_map, seismic_loads=modal_Y['forces'], direction='Y')
-case_results['E_Y_NEG'] = run_load_case(beam_zero_map, seismic_loads=scale_seismic_loads(modal_Y['forces'], -1.0), direction='Y')
-
-# ------------------ COMBINACIONES E.060 Y ENVOLVENTES ------------------
-load_combinations = {
-    '1.4CM+1.7CV': {'D': 1.40, 'L': 1.70},
-    '1.25(CM+CV)+CSx': {'D': 1.25, 'L': 1.25, 'E_X_POS': 1.00},
-    '1.25(CM+CV)-CSx': {'D': 1.25, 'L': 1.25, 'E_X_NEG': 1.00},
-    '1.25(CM+CV)+CSy': {'D': 1.25, 'L': 1.25, 'E_Y_POS': 1.00},
-    '1.25(CM+CV)-CSy': {'D': 1.25, 'L': 1.25, 'E_Y_NEG': 1.00},
-    '0.9CM+CSx': {'D': 0.90, 'E_X_POS': 1.00},
-    '0.9CM-CSx': {'D': 0.90, 'E_X_NEG': 1.00},
-    '0.9CM+CSy': {'D': 0.90, 'E_Y_POS': 1.00},
-    '0.9CM-CSy': {'D': 0.90, 'E_Y_NEG': 1.00},
-}
-
-beam_envelopes = {}
-for ele in beam_tags:
-    L = beam_lengths[ele]
-    x = np.linspace(0.0, L, 401)
-    V_pos = np.full_like(x, -np.inf)
-    V_neg = np.full_like(x, np.inf)
-    M_pos = np.full_like(x, -np.inf)
-    M_neg = np.full_like(x, np.inf)
-    for combo, factors in load_combinations.items():
-        Vi = Vj = Mi = Mj = 0.0
-        for case, coef in factors.items():
-            data = case_results[case]
-            blk = data['beams'][ele]
-            Vi += coef * blk['Vi']
-            Vj += coef * blk['Vj']
-            Mi += coef * blk['Mi']
-            Mj += coef * blk['Mj']
-        x_local, M_curve = hermite_moment_diagram(L, Mi, Mj, Vi, Vj)
-        V_curve = np.gradient(M_curve, x_local, edge_order=2) if L > 0 else np.zeros_like(M_curve)
-        V_pos = np.maximum(V_pos, V_curve)
-        V_neg = np.minimum(V_neg, V_curve)
-        M_pos = np.maximum(M_pos, M_curve)
-        M_neg = np.minimum(M_neg, M_curve)
-    beam_envelopes[ele] = {
-        'x': x,
-        'V_pos': V_pos,
-        'V_neg': V_neg,
-        'M_pos': M_pos,
-        'M_neg': M_neg
+if __name__ == '__main__':
+    build_opensees_model()
+    modal_X = compute_modal_forces('X', 0)
+    modal_Y = compute_modal_forces('Y', 1)
+    
+    load_case_specs = [
+        ('D', w_dead_map, column_dead_loads, None, None),
+        ('L', w_live_map, None, None, None),
+        ('E_X_POS', beam_zero_map, None, modal_X['forces'], 'X'),
+        ('E_X_NEG', beam_zero_map, None, scale_seismic_loads(modal_X['forces'], -1.0), 'X'),
+        ('E_Y_POS', beam_zero_map, None, modal_Y['forces'], 'Y'),
+        ('E_Y_NEG', beam_zero_map, None, scale_seismic_loads(modal_Y['forces'], -1.0), 'Y'),
+    ]
+    case_results = solve_load_cases(load_case_specs)
+    
+    # ------------------ COMBINACIONES E.060 Y ENVOLVENTES ------------------
+    load_combinations = {
+        '1.4CM+1.7CV': {'D': 1.40, 'L': 1.70},
+        '1.25(CM+CV)+CSx': {'D': 1.25, 'L': 1.25, 'E_X_POS': 1.00},
+        '1.25(CM+CV)-CSx': {'D': 1.25, 'L': 1.25, 'E_X_NEG': 1.00},
+        '1.25(CM+CV)+CSy': {'D': 1.25, 'L': 1.25, 'E_Y_POS': 1.00},
+        '1.25(CM+CV)-CSy': {'D': 1.25, 'L': 1.25, 'E_Y_NEG': 1.00},
+        '0.9CM+CSx': {'D': 0.90, 'E_X_POS': 1.00},
+        '0.9CM-CSx': {'D': 0.90, 'E_X_NEG': 1.00},
+        '0.9CM+CSy': {'D': 0.90, 'E_Y_POS': 1.00},
+        '0.9CM-CSy': {'D': 0.90, 'E_Y_NEG': 1.00},
     }
+    
+    beam_envelopes = {}
+    for ele in beam_tags:
+        L = beam_lengths[ele]
+        x = np.linspace(0.0, L, 401)
+        V_pos = np.full_like(x, -np.inf)
+        V_neg = np.full_like(x, np.inf)
+        M_pos = np.full_like(x, -np.inf)
+        M_neg = np.full_like(x, np.inf)
+        for combo, factors in load_combinations.items():
+            Vi = Vj = Mi = Mj = 0.0
+            for case, coef in factors.items():
+                data = case_results[case]
+                blk = data['beams'][ele]
+                Vi += coef * blk['Vi']
+                Vj += coef * blk['Vj']
+                Mi += coef * blk['Mi']
+                Mj += coef * blk['Mj']
+            x_local, M_curve = hermite_moment_diagram(L, Mi, Mj, Vi, Vj)
+            V_curve = np.gradient(M_curve, x_local, edge_order=2) if L > 0 else np.zeros_like(M_curve)
+            V_pos = np.maximum(V_pos, V_curve)
+            V_neg = np.minimum(V_neg, V_curve)
+            M_pos = np.maximum(M_pos, M_curve)
+            M_neg = np.minimum(M_neg, M_curve)
+        beam_envelopes[ele] = {
+            'x': x,
+            'V_pos': V_pos,
+            'V_neg': V_neg,
+            'M_pos': M_pos,
+            'M_neg': M_neg
+        }
+    
+    beam_demand_map = {}
+    global_Mu_pos = 0.0
+    global_Mu_neg = 0.0
+    for ele in beam_tags:
+        env = beam_envelopes[ele]
+        Mu_pos = float(np.max(env['M_pos'])) if env['M_pos'].size else 0.0
+        Mu_neg = float(-np.min(env['M_neg'])) if env['M_neg'].size else 0.0
+        beam_demand_map[ele] = {'Mu_pos': Mu_pos, 'Mu_neg': Mu_neg}
+        global_Mu_pos = max(global_Mu_pos, Mu_pos)
+        global_Mu_neg = max(global_Mu_neg, Mu_neg)
 
-beam_design_results = {}
-for ele in beam_tags:
-    env = beam_envelopes[ele]
-    Mu_pos = float(np.max(env['M_pos'])) if env['M_pos'].size else 0.0
-    Mu_neg = float(-np.min(env['M_neg'])) if env['M_neg'].size else 0.0
-
-    design = select_beam_design(Mu_pos, Mu_neg)
-    if design is None:
-        raise RuntimeError(f'No se encontró un diseño de viga para el elemento {ele}')
-    if not design['ok']:
-        raise RuntimeError(f'La viga {ele} requiere secciones fuera del rango considerado para cumplir')
-    beam_design_results[ele] = design
-
-beam_summary_rows = []
-beam_order_entries = []
-for (ele, iz, iy, ix) in beamsX:
-    design = beam_design_results[ele]
-    bottom_label = design['bottom']['option']['label'] if design['bottom']['option'] else '—'
-    top_label = design['top']['option']['label'] if design['top']['option'] else '—'
-    max_ratio = design['max_ratio']
-    beam_summary_rows.append([
-        ele,
-        'X',
-        f"nivel {iz}, y={iy}, vano x={ix}",
-        f"{design['Mu_pos']:.2f}",
-        f"{design['Mu_neg']:.2f}",
-        bottom_label,
-        top_label,
-        f"{max_ratio:.2f}",
-        'OK' if design['ok'] else 'No cumple'
-    ])
-    beam_order_entries.append((max_ratio, ele, f"Viga-X (nivel {iz}, y={iy}, vano x={ix}, ele={ele})"))
-
-for (ele, iz, ix, iy) in beamsY:
-    design = beam_design_results[ele]
-    bottom_label = design['bottom']['option']['label'] if design['bottom']['option'] else '—'
-    top_label = design['top']['option']['label'] if design['top']['option'] else '—'
-    max_ratio = design['max_ratio']
-    beam_summary_rows.append([
-        ele,
-        'Y',
-        f"nivel {iz}, x={ix}, vano y={iy}",
-        f"{design['Mu_pos']:.2f}",
-        f"{design['Mu_neg']:.2f}",
-        bottom_label,
-        top_label,
-        f"{max_ratio:.2f}",
-        'OK' if design['ok'] else 'No cumple'
-    ])
-    beam_order_entries.append((max_ratio, ele, f"Viga-Y (nivel {iz}, x={ix}, vano y={iy}, ele={ele})"))
-
-ordered_beams = sorted(beam_order_entries, reverse=True)
-
-beam_summary_chunks = chunk_rows(beam_summary_rows, BEAM_SUMMARY_ROWS_PER_PAGE)
-
-column_envelopes = {}
-for (ele, ix, iy, iz) in columns:
-    L = Z[iz] - Z[iz-1]
-    z = np.linspace(0.0, L, 401)
-    My_pos = np.full_like(z, -np.inf)
-    My_neg = np.full_like(z, np.inf)
-    Mz_pos = np.full_like(z, -np.inf)
-    Mz_neg = np.full_like(z, np.inf)
-    Vy_pos = np.full_like(z, -np.inf)
-    Vy_neg = np.full_like(z, np.inf)
-    Vz_pos = np.full_like(z, -np.inf)
-    Vz_neg = np.full_like(z, np.inf)
-    for combo, factors in load_combinations.items():
-        Myi = Myj = Mzi = Mzj = 0.0
-        Vyi = Vyj = Vzi = Vzj = 0.0
-        for case, coef in factors.items():
-            blk = case_results[case]['columns'][ele]
-            Myi += coef * blk['Myi']
-            Myj += coef * blk['Myj']
-            Mzi += coef * blk['Mzi']
-            Mzj += coef * blk['Mzj']
-            Vyi += coef * blk['Vyi']
-            Vyj += coef * blk['Vyj']
-            Vzi += coef * blk['Vzi']
-            Vzj += coef * blk['Vzj']
-        if L > 0:
-            My_curve = Myi + (Myj - Myi) * (z / L)
-            Mz_curve = Mzi + (Mzj - Mzi) * (z / L)
-            Vy_curve = Vyi + (Vyj - Vyi) * (z / L)
-            Vz_curve = Vzi + (Vzj - Vzi) * (z / L)
+    level_groups = build_beam_level_groups(nz)
+    beam_design_results = {}
+    for group_idx, levels in enumerate(level_groups, start=1):
+        group_tags = [ele for (ele, iz, _, _) in beamsX if iz in levels]
+        group_tags += [ele for (ele, iz, _, _) in beamsY if iz in levels]
+        if not group_tags:
+            continue
+        group_Mu_pos = max(beam_demand_map[tag]['Mu_pos'] for tag in group_tags)
+        group_Mu_neg = max(beam_demand_map[tag]['Mu_neg'] for tag in group_tags)
+        design = select_beam_design(group_Mu_pos, group_Mu_neg)
+        if design is None or not design['ok']:
+            raise RuntimeError(f'No se encontró un diseño de viga que cumpla para los niveles {levels}.')
+        section = dict(design['section'])
+        bottom_option = design['bottom']['option']
+        top_option = design['top']['option']
+        if bottom_option is None or top_option is None:
+            raise RuntimeError(f'El diseño de vigas para los niveles {levels} no entregó refuerzo válido.')
+        spacing_bottom = check_beam_spacing(bottom_option, section['b'],
+                                            clear_cover_beam, stirrup_diam_beam)
+        spacing_top = check_beam_spacing(top_option, section['b'],
+                                         clear_cover_beam, stirrup_diam_beam)
+        if not (spacing_bottom['ok'] and spacing_top['ok']):
+            raise RuntimeError(f'El espaciamiento del refuerzo de la viga para los niveles {levels} no cumple.')
+        bottom_options = [bottom_option]
+        top_options = [top_option]
+        for tag in group_tags:
+            demand = beam_demand_map[tag]
+            Mu_pos = demand['Mu_pos']
+            Mu_neg = demand['Mu_neg']
+            bottom_design = design_beam_flexure(Mu_pos, 'bottom', bottom_options,
+                                                section['b'], section['h'],
+                                                clear_cover_beam, stirrup_diam_beam,
+                                                fc_beam, fy_beam, phi_flex_beam)
+            top_design = design_beam_flexure(Mu_neg, 'top', top_options,
+                                             section['b'], section['h'],
+                                             clear_cover_beam, stirrup_diam_beam,
+                                             fc_beam, fy_beam, phi_flex_beam)
+            max_ratio = max(bottom_design['ratio'], top_design['ratio'])
+            ok = (bottom_design['ok'] and top_design['ok']
+                  and spacing_bottom['ok'] and spacing_top['ok'])
+            if not ok:
+                raise RuntimeError(
+                    f'La viga {tag} no cumple con la sección y refuerzo adoptados para los niveles {levels}.')
+            beam_design_results[tag] = {
+                'Mu_pos': Mu_pos,
+                'Mu_neg': Mu_neg,
+                'bottom': bottom_design,
+                'top': top_design,
+                'spacing': {'bottom': dict(spacing_bottom), 'top': dict(spacing_top)},
+                'section': dict(section),
+                'max_ratio': max_ratio,
+                'ok': ok,
+                'size_set': design['size_set'],
+                'group_id': group_idx,
+                'group_levels': tuple(levels)
+            }
+    
+    beam_summary_rows = []
+    beam_order_entries = []
+    for (ele, iz, iy, ix) in beamsX:
+        design = beam_design_results[ele]
+        bottom_label = design['bottom']['option']['label'] if design['bottom']['option'] else '—'
+        top_label = design['top']['option']['label'] if design['top']['option'] else '—'
+        max_ratio = design['max_ratio']
+        beam_summary_rows.append([
+            ele,
+            'X',
+            f"nivel {iz}, y={iy}, vano x={ix}",
+            f"{design['Mu_pos']:.2f}",
+            f"{design['Mu_neg']:.2f}",
+            bottom_label,
+            top_label,
+            f"{max_ratio:.2f}",
+            'OK' if design['ok'] else 'No cumple'
+        ])
+        beam_order_entries.append((max_ratio, ele, f"Viga-X (nivel {iz}, y={iy}, vano x={ix}, ele={ele})"))
+    
+    for (ele, iz, ix, iy) in beamsY:
+        design = beam_design_results[ele]
+        bottom_label = design['bottom']['option']['label'] if design['bottom']['option'] else '—'
+        top_label = design['top']['option']['label'] if design['top']['option'] else '—'
+        max_ratio = design['max_ratio']
+        beam_summary_rows.append([
+            ele,
+            'Y',
+            f"nivel {iz}, x={ix}, vano y={iy}",
+            f"{design['Mu_pos']:.2f}",
+            f"{design['Mu_neg']:.2f}",
+            bottom_label,
+            top_label,
+            f"{max_ratio:.2f}",
+            'OK' if design['ok'] else 'No cumple'
+        ])
+        beam_order_entries.append((max_ratio, ele, f"Viga-Y (nivel {iz}, x={ix}, vano y={iy}, ele={ele})"))
+    
+    ordered_beams = sorted(beam_order_entries, reverse=True)
+    
+    beam_summary_chunks = chunk_rows(beam_summary_rows, BEAM_SUMMARY_ROWS_PER_PAGE)
+    
+    column_envelopes = {}
+    for (ele, ix, iy, iz) in columns:
+        L = Z[iz] - Z[iz-1]
+        z = np.linspace(0.0, L, 401)
+        My_pos = np.full_like(z, -np.inf)
+        My_neg = np.full_like(z, np.inf)
+        Mz_pos = np.full_like(z, -np.inf)
+        Mz_neg = np.full_like(z, np.inf)
+        Vy_pos = np.full_like(z, -np.inf)
+        Vy_neg = np.full_like(z, np.inf)
+        Vz_pos = np.full_like(z, -np.inf)
+        Vz_neg = np.full_like(z, np.inf)
+        for combo, factors in load_combinations.items():
+            Myi = Myj = Mzi = Mzj = 0.0
+            Vyi = Vyj = Vzi = Vzj = 0.0
+            for case, coef in factors.items():
+                blk = case_results[case]['columns'][ele]
+                Myi += coef * blk['Myi']
+                Myj += coef * blk['Myj']
+                Mzi += coef * blk['Mzi']
+                Mzj += coef * blk['Mzj']
+                Vyi += coef * blk['Vyi']
+                Vyj += coef * blk['Vyj']
+                Vzi += coef * blk['Vzi']
+                Vzj += coef * blk['Vzj']
+            if L > 0:
+                My_curve = Myi + (Myj - Myi) * (z / L)
+                Mz_curve = Mzi + (Mzj - Mzi) * (z / L)
+                Vy_curve = Vyi + (Vyj - Vyi) * (z / L)
+                Vz_curve = Vzi + (Vzj - Vzi) * (z / L)
+            else:
+                My_curve = np.full_like(z, Myi)
+                Mz_curve = np.full_like(z, Mzi)
+                Vy_curve = np.full_like(z, Vyi)
+                Vz_curve = np.full_like(z, Vzi)
+            My_pos = np.maximum(My_pos, My_curve)
+            My_neg = np.minimum(My_neg, My_curve)
+            Mz_pos = np.maximum(Mz_pos, Mz_curve)
+            Mz_neg = np.minimum(Mz_neg, Mz_curve)
+            Vy_pos = np.maximum(Vy_pos, Vy_curve)
+            Vy_neg = np.minimum(Vy_neg, Vy_curve)
+            Vz_pos = np.maximum(Vz_pos, Vz_curve)
+            Vz_neg = np.minimum(Vz_neg, Vz_curve)
+        column_envelopes[ele] = {
+            'z': z,
+            'My_pos': My_pos,
+            'My_neg': My_neg,
+            'Mz_pos': Mz_pos,
+            'Mz_neg': Mz_neg,
+            'Vy_pos': Vy_pos,
+            'Vy_neg': Vy_neg,
+            'Vz_pos': Vz_pos,
+            'Vz_neg': Vz_neg,
+            'nivel': iz
+        }
+    
+    combo_names = list(load_combinations.keys())
+    column_combo_forces = {}
+    for (ele, ix, iy, iz) in columns:
+        column_combo_forces[ele] = {
+            'i': {},
+            'j': {},
+            'meta': {
+                'ix': ix,
+                'iy': iy,
+                'iz': iz,
+                'z_bottom': Z[iz-1],
+                'z_top': Z[iz]
+            }
+        }
+        for combo, factors in load_combinations.items():
+            Pi = Pj = Myi = Myj = Mzi = Mzj = 0.0
+            Vyi = Vyj = Vzi = Vzj = 0.0
+            for case, coef in factors.items():
+                blk = case_results[case]['columns'][ele]
+                Pi += coef * blk['Pi']
+                Pj += coef * blk['Pj']
+                Myi += coef * blk['Myi']
+                Myj += coef * blk['Myj']
+                Mzi += coef * blk['Mzi']
+                Mzj += coef * blk['Mzj']
+                Vyi += coef * blk['Vyi']
+                Vyj += coef * blk['Vyj']
+                Vzi += coef * blk['Vzi']
+                Vzj += coef * blk['Vzj']
+            Pu = 0.5 * (Pi + Pj)
+            column_combo_forces[ele]['i'][combo] = {
+                'Pu': Pu,
+                'P_end': Pi,
+                'Vy': Vyi,
+                'Vz': Vzi,
+                'My': Myi,
+                'Mz': Mzi
+            }
+            column_combo_forces[ele]['j'][combo] = {
+                'Pu': Pu,
+                'P_end': Pj,
+                'Vy': Vyj,
+                'Vz': Vzj,
+                'My': Myj,
+                'Mz': Mzj
+            }
+    
+    def section_response_uniaxial(axis, c, rebar_layout, section_dims, compression_limit_ton,
+                                  fc=fc_col, fy=fy_col, Es=Es_col, eps_c=eps_cu):
+        depth = section_dims['h'] if axis == 'y' else section_dims['b']
+        width = section_dims['b'] if axis == 'y' else section_dims['h']
+        coord_key = 'z' if axis == 'y' else 'y'
+        extreme = depth / 2.0
+        beta1 = beta1_factor(fc)
+        c_eff = max(c, 1e-6)
+        a = beta1 * c_eff
+        if a <= 0.0:
+            Cc_kN = 0.0
+            uc = extreme
+        elif a >= depth:
+            Cc_kN = 0.85 * fc * width * depth * 1000.0
+            uc = 0.0
         else:
-            My_curve = np.full_like(z, Myi)
-            Mz_curve = np.full_like(z, Mzi)
-            Vy_curve = np.full_like(z, Vyi)
-            Vz_curve = np.full_like(z, Vzi)
-        My_pos = np.maximum(My_pos, My_curve)
-        My_neg = np.minimum(My_neg, My_curve)
-        Mz_pos = np.maximum(Mz_pos, Mz_curve)
-        Mz_neg = np.minimum(Mz_neg, Mz_curve)
-        Vy_pos = np.maximum(Vy_pos, Vy_curve)
-        Vy_neg = np.minimum(Vy_neg, Vy_curve)
-        Vz_pos = np.maximum(Vz_pos, Vz_curve)
-        Vz_neg = np.minimum(Vz_neg, Vz_curve)
-    column_envelopes[ele] = {
-        'z': z,
-        'My_pos': My_pos,
-        'My_neg': My_neg,
-        'Mz_pos': Mz_pos,
-        'Mz_neg': Mz_neg,
-        'Vy_pos': Vy_pos,
-        'Vy_neg': Vy_neg,
-        'Vz_pos': Vz_pos,
-        'Vz_neg': Vz_neg,
-        'nivel': iz
-    }
-
-combo_names = list(load_combinations.keys())
-column_combo_forces = {}
-for (ele, ix, iy, iz) in columns:
-    column_combo_forces[ele] = {
-        'i': {},
-        'j': {},
-        'meta': {
-            'ix': ix,
-            'iy': iy,
-            'iz': iz,
-            'z_bottom': Z[iz-1],
-            'z_top': Z[iz]
-        }
-    }
-    for combo, factors in load_combinations.items():
-        Pi = Pj = Myi = Myj = Mzi = Mzj = 0.0
-        Vyi = Vyj = Vzi = Vzj = 0.0
-        for case, coef in factors.items():
-            blk = case_results[case]['columns'][ele]
-            Pi += coef * blk['Pi']
-            Pj += coef * blk['Pj']
-            Myi += coef * blk['Myi']
-            Myj += coef * blk['Myj']
-            Mzi += coef * blk['Mzi']
-            Mzj += coef * blk['Mzj']
-            Vyi += coef * blk['Vyi']
-            Vyj += coef * blk['Vyj']
-            Vzi += coef * blk['Vzi']
-            Vzj += coef * blk['Vzj']
-        Pu = 0.5 * (Pi + Pj)
-        column_combo_forces[ele]['i'][combo] = {
-            'Pu': Pu,
-            'P_end': Pi,
-            'Vy': Vyi,
-            'Vz': Vzi,
-            'My': Myi,
-            'Mz': Mzi
-        }
-        column_combo_forces[ele]['j'][combo] = {
-            'Pu': Pu,
-            'P_end': Pj,
-            'Vy': Vyj,
-            'Vz': Vzj,
-            'My': Myj,
-            'Mz': Mzj
-        }
-
-def section_response_uniaxial(axis, c, rebar_layout, section_dims, compression_limit_ton,
-                              fc=fc_col, fy=fy_col, Es=Es_col, eps_c=eps_cu):
-    depth = section_dims['h'] if axis == 'y' else section_dims['b']
-    width = section_dims['b'] if axis == 'y' else section_dims['h']
-    coord_key = 'z' if axis == 'y' else 'y'
-    extreme = depth / 2.0
-    beta1 = beta1_factor(fc)
-    c_eff = max(c, 1e-6)
-    a = beta1 * c_eff
-    if a <= 0.0:
-        Cc_kN = 0.0
-        uc = extreme
-    elif a >= depth:
-        Cc_kN = 0.85 * fc * width * depth * 1000.0
-        uc = 0.0
-    else:
-        Cc_kN = 0.85 * fc * width * a * 1000.0
-        uc = extreme - a / 2.0
-    Pn_kN = Cc_kN
-    Mn_kN_m = Cc_kN * uc
-    eps_tension = 0.0
-    eps_y = fy / Es
-    for bar in rebar_layout:
-        coord = bar[coord_key]
-        dist = extreme - coord
-        strain = eps_c * (1.0 - dist / c_eff)
-        stress = np.clip(Es * strain, -fy, fy)
-        Fs_kN = stress * bar['area'] * 1000.0
-        Pn_kN += Fs_kN
-        Mn_kN_m += Fs_kN * coord
-        eps_tension = min(eps_tension, strain)
-    eps_t = abs(min(eps_tension, 0.0))
-    if eps_t <= eps_y:
-        phi_m = 0.65
-    elif eps_t >= eps_y + 0.003:
-        phi_m = 0.90
-    else:
-        phi_m = 0.65 + (eps_t - eps_y) * (0.25 / 0.003)
-    phi_m = np.clip(phi_m, 0.65, 0.90)
-    Pn_ton = Pn_kN * kN_TO_TON
-    Mn_ton_m = Mn_kN_m * kN_TO_TON
-    phiMn_ton_m = phi_m * abs(Mn_ton_m)
-    if Pn_ton >= 0.0:
-        phiPn_ton = phi_m * min(Pn_ton, compression_limit_ton)
-    else:
-        phiPn_ton = phi_m * Pn_ton
-    return {
-        'Pn': Pn_ton,
-        'Mn': abs(Mn_ton_m),
-        'phiMn': phiMn_ton_m,
-        'phiPn': phiPn_ton,
-        'phi_m': phi_m,
-        'eps_t': eps_t
-    }
-
-def compute_uniaxial_curve(axis, rebar_layout, section_dims, compression_limit_ton, npts=240):
-    depth = section_dims['h'] if axis == 'y' else section_dims['b']
-    c_values = np.linspace(0.01, depth * 6.0, npts)
-    data = {'Pn': [], 'phiPn': [], 'Mn': [], 'phiMn': [], 'phi_m': [], 'eps_t': []}
-    for c in c_values:
-        res = section_response_uniaxial(axis, c, rebar_layout, section_dims, compression_limit_ton)
-        for key in data:
-            data[key].append(res[key])
-    steel_area = sum(bar['area'] for bar in rebar_layout)
-    tension_capacity_ton = -fy_col * steel_area * 1000.0 * kN_TO_TON
-    phi_tension = 0.90
-    data['Pn'].append(tension_capacity_ton)
-    data['phiPn'].append(phi_tension * tension_capacity_ton)
-    data['Mn'].append(0.0)
-    data['phiMn'].append(0.0)
-    data['phi_m'].append(phi_tension)
-    data['eps_t'].append(fy_col / Es_col + 0.003)
-    return {key: np.array(values, dtype=float) for key, values in data.items()}
-
-
-def build_interaction_plot_data(curve):
-    """Ordena y depura los resultados uniaxiales para graficar Pn-Mn.
-
-    Se eliminan duplicados en términos de esfuerzo axial para evitar saltos en
-    la curva y se devuelven los arreglos ordenados de manera creciente en Pu.
-    """
-
-    P = np.asarray(curve['Pn'], dtype=float)
-    phiP = np.asarray(curve['phiPn'], dtype=float)
-    M = np.asarray(curve['Mn'], dtype=float)
-    phiM = np.asarray(curve['phiMn'], dtype=float)
-
-    order = np.argsort(P)
-    P_sorted = P[order]
-    phiP_sorted = phiP[order]
-    M_sorted = M[order]
-    phiM_sorted = phiM[order]
-
-    unique_P = []
-    unique_phiP = []
-    unique_M = []
-    unique_phiM = []
-    last_p = None
-    for p, pp, m, pm in zip(P_sorted, phiP_sorted, M_sorted, phiM_sorted):
-        if last_p is not None and abs(p - last_p) < 1e-6:
-            # Mantener el punto con mayor momento para mejorar la envolvente
-            if abs(m) > abs(unique_M[-1]):
-                unique_M[-1] = m
-                unique_phiM[-1] = pm
-            if abs(pp) > abs(unique_phiP[-1]):
-                unique_phiP[-1] = pp
+            Cc_kN = 0.85 * fc * width * a * 1000.0
+            uc = extreme - a / 2.0
+        Pn_kN = Cc_kN
+        Mn_kN_m = Cc_kN * uc
+        eps_tension = 0.0
+        eps_y = fy / Es
+        for bar in rebar_layout:
+            coord = bar[coord_key]
+            dist = extreme - coord
+            strain = eps_c * (1.0 - dist / c_eff)
+            stress = np.clip(Es * strain, -fy, fy)
+            Fs_kN = stress * bar['area'] * 1000.0
+            Pn_kN += Fs_kN
+            Mn_kN_m += Fs_kN * coord
+            eps_tension = min(eps_tension, strain)
+        eps_t = abs(min(eps_tension, 0.0))
+        if eps_t <= eps_y:
+            phi_m = 0.65
+        elif eps_t >= eps_y + 0.003:
+            phi_m = 0.90
         else:
-            unique_P.append(p)
-            unique_phiP.append(pp)
-            unique_M.append(m)
-            unique_phiM.append(pm)
-            last_p = p
-
-    return {
-        'Pn': np.array(unique_P, dtype=float),
-        'phiPn': np.array(unique_phiP, dtype=float),
-        'Mn': np.array(unique_M, dtype=float),
-        'phiMn': np.array(unique_phiM, dtype=float)
-    }
-
-class MomentCapacityCurve:
-    def __init__(self, P_values, phiM_values, phiPn0):
-        P_aug = np.append(P_values, phiPn0)
-        M_aug = np.append(phiM_values, 0.0)
-        order = np.argsort(P_aug)
-        P_sorted = P_aug[order]
-        M_sorted = M_aug[order]
+            phi_m = 0.65 + (eps_t - eps_y) * (0.25 / 0.003)
+        phi_m = np.clip(phi_m, 0.65, 0.90)
+        Pn_ton = Pn_kN * kN_TO_TON
+        Mn_ton_m = Mn_kN_m * kN_TO_TON
+        phiMn_ton_m = phi_m * abs(Mn_ton_m)
+        if Pn_ton >= 0.0:
+            phiPn_ton = phi_m * min(Pn_ton, compression_limit_ton)
+        else:
+            phiPn_ton = phi_m * Pn_ton
+        return {
+            'Pn': Pn_ton,
+            'Mn': abs(Mn_ton_m),
+            'phiMn': phiMn_ton_m,
+            'phiPn': phiPn_ton,
+            'phi_m': phi_m,
+            'eps_t': eps_t
+        }
+    
+    def compute_uniaxial_curve(axis, rebar_layout, section_dims, compression_limit_ton, npts=240):
+        depth = section_dims['h'] if axis == 'y' else section_dims['b']
+        c_values = np.linspace(0.01, depth * 6.0, npts)
+        data = {'Pn': [], 'phiPn': [], 'Mn': [], 'phiMn': [], 'phi_m': [], 'eps_t': []}
+        for c in c_values:
+            res = section_response_uniaxial(axis, c, rebar_layout, section_dims, compression_limit_ton)
+            for key in data:
+                data[key].append(res[key])
+        steel_area = sum(bar['area'] for bar in rebar_layout)
+        tension_capacity_ton = -fy_col * steel_area * 1000.0 * kN_TO_TON
+        phi_tension = 0.90
+        data['Pn'].append(tension_capacity_ton)
+        data['phiPn'].append(phi_tension * tension_capacity_ton)
+        data['Mn'].append(0.0)
+        data['phiMn'].append(0.0)
+        data['phi_m'].append(phi_tension)
+        data['eps_t'].append(fy_col / Es_col + 0.003)
+        return {key: np.array(values, dtype=float) for key, values in data.items()}
+    
+    
+    def build_interaction_plot_data(curve):
+        """Ordena y depura los resultados uniaxiales para graficar Pn-Mn.
+    
+        Se eliminan duplicados en términos de esfuerzo axial para evitar saltos en
+        la curva y se devuelven los arreglos ordenados de manera creciente en Pu.
+        """
+    
+        P = np.asarray(curve['Pn'], dtype=float)
+        phiP = np.asarray(curve['phiPn'], dtype=float)
+        M = np.asarray(curve['Mn'], dtype=float)
+        phiM = np.asarray(curve['phiMn'], dtype=float)
+    
+        order = np.argsort(P)
+        P_sorted = P[order]
+        phiP_sorted = phiP[order]
+        M_sorted = M[order]
+        phiM_sorted = phiM[order]
+    
         unique_P = []
+        unique_phiP = []
         unique_M = []
-        for p, m in zip(P_sorted, M_sorted):
-            if unique_P and abs(p - unique_P[-1]) < 1e-4:
-                unique_M[-1] = max(unique_M[-1], m)
+        unique_phiM = []
+        last_p = None
+        for p, pp, m, pm in zip(P_sorted, phiP_sorted, M_sorted, phiM_sorted):
+            if last_p is not None and abs(p - last_p) < 1e-6:
+                # Mantener el punto con mayor momento para mejorar la envolvente
+                if abs(m) > abs(unique_M[-1]):
+                    unique_M[-1] = m
+                    unique_phiM[-1] = pm
+                if abs(pp) > abs(unique_phiP[-1]):
+                    unique_phiP[-1] = pp
             else:
                 unique_P.append(p)
-                unique_M.append(max(m, 0.0))
-        self.P = np.array(unique_P, dtype=float)
-        self.M = np.array(unique_M, dtype=float)
-
-    def phiMn(self, Pu):
-        if Pu <= self.P[0]:
-            return self.M[0]
-        if Pu >= self.P[-1]:
-            return self.M[-1]
-        return float(np.interp(Pu, self.P, self.M))
-
-def bresler_alpha(Pu, phiPn0):
-    if phiPn0 <= 1e-6:
-        return 1.0
-    ratio = max(0.0, Pu) / phiPn0
-    if ratio <= 0.2:
-        return 1.0
-    ratio = min(ratio, 0.99)
-    return min(10.0, 1.0 / (1.0 - ratio))
-
-def evaluate_bresler(Pu, My, Mz, curve_y, curve_z, phiPn0):
-    cap_y = curve_y.phiMn(Pu)
-    cap_z = curve_z.phiMn(Pu)
-    if cap_y <= 1e-6 or cap_z <= 1e-6:
-        return np.inf, 1.0, cap_y, cap_z
-    alpha = bresler_alpha(Pu, phiPn0) if Pu >= 0.0 else 1.0
-    ratio_y = abs(My) / cap_y
-    ratio_z = abs(Mz) / cap_z
-    demand = ratio_y**alpha + ratio_z**alpha
-    return demand, alpha, cap_y, cap_z
-
-def bresler_boundary(Pu, curve_y, curve_z, phiPn0, npts=361):
-    cap_y = curve_y.phiMn(Pu)
-    cap_z = curve_z.phiMn(Pu)
-    if cap_y <= 1e-6 or cap_z <= 1e-6:
-        return None
-    alpha = bresler_alpha(Pu, phiPn0) if Pu >= 0.0 else 1.0
-    xs = np.linspace(-cap_y, cap_y, npts)
-    base = np.clip(1.0 - np.power(np.abs(xs) / max(cap_y, 1e-9), alpha), 0.0, 1.0)
-    ys = cap_z * np.power(base, 1.0 / alpha)
-    return xs, ys, alpha
-
-
-
-def evaluate_column_candidate(demand_data, dims, sizes):
-    b, h = dims
-    section_dims = {'b': b, 'h': h}
-    try:
-        layout_data = build_column_rebar_layout(b, h, clear_cover_col, stirrup_diam, column_pattern, sizes)
-    except ValueError:
-        return None
-
-    spacing_info = check_column_spacing(layout_data['layout'])
-    Ag = b * h
-    As_total = layout_data['total_area']
-    rho = As_total / Ag if Ag > 0 else 0.0
-
-    Pn0_nom_kN = 0.85 * fc_col * (Ag - As_total) * 1000.0 + fy_col * As_total * 1000.0
-    phiPn0_ton = phi_axial_col * Pn0_nom_kN * kN_TO_TON
-    Pn0_limit_ton = 0.8 * Pn0_nom_kN * kN_TO_TON
-
-    uniaxial_y = compute_uniaxial_curve('y', layout_data['layout'], section_dims, Pn0_limit_ton)
-    uniaxial_z = compute_uniaxial_curve('z', layout_data['layout'], section_dims, Pn0_limit_ton)
-    moment_curve_y = MomentCapacityCurve(uniaxial_y['Pn'], uniaxial_y['phiMn'], phiPn0_ton)
-    moment_curve_z = MomentCapacityCurve(uniaxial_z['Pn'], uniaxial_z['phiMn'], phiPn0_ton)
-    interaction_curves = {
-        'y': build_interaction_plot_data(uniaxial_y),
-        'z': build_interaction_plot_data(uniaxial_z)
-    }
-
-    checks = {'i': {}, 'j': {}}
-    ratios_all = []
-    Pu_all = []
-    for end in ('i', 'j'):
-        for combo in combo_names:
-            data = demand_data[end][combo]
-            Pu = data['Pu']
-            My = data['My']
-            Mz = data['Mz']
-            demand, alpha, cap_y, cap_z = evaluate_bresler(Pu, My, Mz, moment_curve_y, moment_curve_z, phiPn0_ton)
-            ratio_y = abs(My) / cap_y if cap_y > 1e-6 else np.inf
-            ratio_z = abs(Mz) / cap_z if cap_z > 1e-6 else np.inf
-            checks[end][combo] = {
-                'Pu': Pu,
-                'My': My,
-                'Mz': Mz,
-                'ratio': demand,
-                'alpha': alpha,
-                'cap_y': cap_y,
-                'cap_z': cap_z,
-                'ratio_y': ratio_y,
-                'ratio_z': ratio_z
-            }
-            ratios_all.append(demand)
-            Pu_all.append(Pu)
-
-    max_ratio = max(ratios_all) if ratios_all else 0.0
-    Pu_max_abs = max((abs(p) for p in Pu_all), default=0.0)
-    Pu_max_comp = max((p for p in Pu_all if p >= 0.0), default=0.0)
-    Pu_min_ten = min((p for p in Pu_all if p <= 0.0), default=0.0)
-
-    unique_P = sorted({float(f"{p:.4f}") for p in Pu_all})
-    max_levels = 8
-    if len(unique_P) > max_levels:
-        idxs = np.linspace(0, len(unique_P) - 1, max_levels).astype(int)
-        Pu_plot_levels = [unique_P[i] for i in idxs]
-    else:
-        Pu_plot_levels = unique_P
-    if 0.0 not in Pu_plot_levels:
-        Pu_plot_levels.append(0.0)
-
-    summary = {
-        'phiPn0_ton': phiPn0_ton,
-        'Pn0_limit_ton': Pn0_limit_ton,
-        'As_total': As_total,
-        'rho': rho,
-        'max_ratio': max_ratio,
-        'Pu_max_abs': Pu_max_abs,
-        'Pu_max_comp': Pu_max_comp,
-        'Pu_min_ten': Pu_min_ten,
-        'Pu_levels': sorted(Pu_plot_levels),
-        'strength_ok': max_ratio <= 1.0 + 1e-6,
-        'spacing_ok': spacing_info['ok'],
-        'ok': (max_ratio <= 1.0 + 1e-6) and spacing_info['ok'],
-        'rebar_sizes': sizes
-    }
-
-    return {
-        'section': {'b': b, 'h': h, 'Ag': Ag},
-        'layout': layout_data,
-        'spacing': spacing_info,
-        'checks': checks,
-        'summary': summary,
-        'curves': {
-            'interaction': interaction_curves,
-            'moment_y': moment_curve_y,
-            'moment_z': moment_curve_z,
-            'uniaxial_y': uniaxial_y,
-            'uniaxial_z': uniaxial_z
+                unique_phiP.append(pp)
+                unique_M.append(m)
+                unique_phiM.append(pm)
+                last_p = p
+    
+        return {
+            'Pn': np.array(unique_P, dtype=float),
+            'phiPn': np.array(unique_phiP, dtype=float),
+            'Mn': np.array(unique_M, dtype=float),
+            'phiMn': np.array(unique_phiM, dtype=float)
         }
-    }
+    
+    class MomentCapacityCurve:
+        def __init__(self, P_values, phiM_values, phiPn0):
+            P_aug = np.append(P_values, phiPn0)
+            M_aug = np.append(phiM_values, 0.0)
+            order = np.argsort(P_aug)
+            P_sorted = P_aug[order]
+            M_sorted = M_aug[order]
+            unique_P = []
+            unique_M = []
+            for p, m in zip(P_sorted, M_sorted):
+                if unique_P and abs(p - unique_P[-1]) < 1e-4:
+                    unique_M[-1] = max(unique_M[-1], m)
+                else:
+                    unique_P.append(p)
+                    unique_M.append(max(m, 0.0))
+            self.P = np.array(unique_P, dtype=float)
+            self.M = np.array(unique_M, dtype=float)
+    
+        def phiMn(self, Pu):
+            if Pu <= self.P[0]:
+                return self.M[0]
+            if Pu >= self.P[-1]:
+                return self.M[-1]
+            return float(np.interp(Pu, self.P, self.M))
+    
+    def bresler_alpha(Pu, phiPn0):
+        if phiPn0 <= 1e-6:
+            return 1.0
+        ratio = max(0.0, Pu) / phiPn0
+        if ratio <= 0.2:
+            return 1.0
+        ratio = min(ratio, 0.99)
+        return min(10.0, 1.0 / (1.0 - ratio))
+    
+    def evaluate_bresler(Pu, My, Mz, curve_y, curve_z, phiPn0):
+        cap_y = curve_y.phiMn(Pu)
+        cap_z = curve_z.phiMn(Pu)
+        if cap_y <= 1e-6 or cap_z <= 1e-6:
+            return np.inf, 1.0, cap_y, cap_z
+        alpha = bresler_alpha(Pu, phiPn0) if Pu >= 0.0 else 1.0
+        ratio_y = abs(My) / cap_y
+        ratio_z = abs(Mz) / cap_z
+        demand = ratio_y**alpha + ratio_z**alpha
+        return demand, alpha, cap_y, cap_z
+    
+    def bresler_boundary(Pu, curve_y, curve_z, phiPn0, npts=361):
+        cap_y = curve_y.phiMn(Pu)
+        cap_z = curve_z.phiMn(Pu)
+        if cap_y <= 1e-6 or cap_z <= 1e-6:
+            return None
+        alpha = bresler_alpha(Pu, phiPn0) if Pu >= 0.0 else 1.0
+        xs = np.linspace(-cap_y, cap_y, npts)
+        base = np.clip(1.0 - np.power(np.abs(xs) / max(cap_y, 1e-9), alpha), 0.0, 1.0)
+        ys = cap_z * np.power(base, 1.0 / alpha)
+        return xs, ys, alpha
+    
+    
+    
+    COLUMN_INTERACTION_LIMIT = 0.995
+
+    def evaluate_column_candidate(demand_data, dims, sizes):
+        b, h = dims
+        section_dims = {'b': b, 'h': h}
+        try:
+            layout_data = build_column_rebar_layout(b, h, clear_cover_col, stirrup_diam, column_pattern, sizes)
+        except ValueError:
+            return None
+    
+        spacing_info = check_column_spacing(layout_data['layout'])
+        Ag = b * h
+        As_total = layout_data['total_area']
+        rho = As_total / Ag if Ag > 0 else 0.0
+    
+        Pn0_nom_kN = 0.85 * fc_col * (Ag - As_total) * 1000.0 + fy_col * As_total * 1000.0
+        phiPn0_ton = phi_axial_col * Pn0_nom_kN * kN_TO_TON
+        Pn0_limit_ton = 0.8 * Pn0_nom_kN * kN_TO_TON
+    
+        uniaxial_y = compute_uniaxial_curve('y', layout_data['layout'], section_dims, Pn0_limit_ton)
+        uniaxial_z = compute_uniaxial_curve('z', layout_data['layout'], section_dims, Pn0_limit_ton)
+        interaction_y = build_interaction_plot_data(uniaxial_y)
+        interaction_z = build_interaction_plot_data(uniaxial_z)
+        moment_curve_y = MomentCapacityCurve(interaction_y['phiPn'], interaction_y['phiMn'], phiPn0_ton)
+        moment_curve_z = MomentCapacityCurve(interaction_z['phiPn'], interaction_z['phiMn'], phiPn0_ton)
+        interaction_curves = {
+            'y': interaction_y,
+            'z': interaction_z
+        }
+    
+        checks = {'i': {}, 'j': {}}
+        ratios_all = []
+        ratios_y = []
+        ratios_z = []
+        Pu_all = []
+        for end in ('i', 'j'):
+            end_combos = sorted(demand_data[end].keys())
+            for combo in end_combos:
+                data = demand_data[end][combo]
+                Pu = data['Pu']
+                My = data['My']
+                Mz = data['Mz']
+                demand, alpha, cap_y, cap_z = evaluate_bresler(Pu, My, Mz, moment_curve_y, moment_curve_z, phiPn0_ton)
+                ratio_y = abs(My) / cap_y if cap_y > 1e-6 else np.inf
+                ratio_z = abs(Mz) / cap_z if cap_z > 1e-6 else np.inf
+                checks[end][combo] = {
+                    'Pu': Pu,
+                    'My': My,
+                    'Mz': Mz,
+                    'ratio': demand,
+                    'alpha': alpha,
+                    'cap_y': cap_y,
+                    'cap_z': cap_z,
+                    'ratio_y': ratio_y,
+                    'ratio_z': ratio_z
+                }
+                ratios_all.append(demand)
+                ratios_y.append(ratio_y)
+                ratios_z.append(ratio_z)
+                Pu_all.append(Pu)
+
+        max_ratio = max(ratios_all) if ratios_all else 0.0
+        max_ratio_y = max(ratios_y) if ratios_y else 0.0
+        max_ratio_z = max(ratios_z) if ratios_z else 0.0
+        Pu_max_abs = max((abs(p) for p in Pu_all), default=0.0)
+        Pu_max_comp = max((p for p in Pu_all if p >= 0.0), default=0.0)
+        Pu_min_ten = min((p for p in Pu_all if p <= 0.0), default=0.0)
+    
+        unique_P = sorted({float(f"{p:.4f}") for p in Pu_all})
+        max_levels = 8
+        if len(unique_P) > max_levels:
+            idxs = np.linspace(0, len(unique_P) - 1, max_levels).astype(int)
+            Pu_plot_levels = [unique_P[i] for i in idxs]
+        else:
+            Pu_plot_levels = unique_P
+        if 0.0 not in Pu_plot_levels:
+            Pu_plot_levels.append(0.0)
+    
+        summary = {
+            'phiPn0_ton': phiPn0_ton,
+            'Pn0_limit_ton': Pn0_limit_ton,
+            'As_total': As_total,
+            'rho': rho,
+            'max_ratio': max_ratio,
+            'max_ratio_y': max_ratio_y,
+            'max_ratio_z': max_ratio_z,
+            'Pu_max_abs': Pu_max_abs,
+            'Pu_max_comp': Pu_max_comp,
+            'Pu_min_ten': Pu_min_ten,
+            'Pu_levels': sorted(Pu_plot_levels),
+            'ratio_limit': COLUMN_INTERACTION_LIMIT,
+            'strength_ok': (max_ratio <= COLUMN_INTERACTION_LIMIT
+                            and max_ratio_y <= COLUMN_INTERACTION_LIMIT
+                            and max_ratio_z <= COLUMN_INTERACTION_LIMIT),
+            'spacing_ok': spacing_info['ok'],
+            'ok': ((max_ratio <= COLUMN_INTERACTION_LIMIT
+                    and max_ratio_y <= COLUMN_INTERACTION_LIMIT
+                    and max_ratio_z <= COLUMN_INTERACTION_LIMIT)
+                   and spacing_info['ok']),
+            'rebar_sizes': sizes
+        }
+    
+        return {
+            'section': {'b': b, 'h': h, 'Ag': Ag},
+            'layout': layout_data,
+            'spacing': spacing_info,
+            'checks': checks,
+            'summary': summary,
+            'curves': {
+                'interaction': interaction_curves,
+                'moment_y': moment_curve_y,
+                'moment_z': moment_curve_z,
+                'uniaxial_y': uniaxial_y,
+                'uniaxial_z': uniaxial_z
+            }
+        }
+    
+    
+    def select_column_design(demand_data, section_candidates, rebar_combos):
+        best_design = None
+        best_metric = np.inf
+        best_spacing = False
+        best_ok_design = None
+        best_ok_score = None
+        for dims in section_candidates:
+            for sizes in rebar_combos:
+                design = evaluate_column_candidate(demand_data, dims, sizes)
+                if design is None:
+                    continue
+                summary = design['summary']
+                metric = max(summary['max_ratio'], summary['max_ratio_y'], summary['max_ratio_z'])
+                spacing_ok = summary['spacing_ok']
+                if summary['ok']:
+                    steel_area = summary['As_total']
+                    unique_sizes = sorted(
+                        {lbl for lbl in (summary['rebar_sizes']['corner'],
+                                         summary['rebar_sizes']['face_y'],
+                                         summary['rebar_sizes']['face_x']) if lbl},
+                        key=lambda lbl: column_bar_index[lbl]
+                    )
+                    size_max_idx = max((column_bar_index[lbl] for lbl in unique_sizes), default=-1)
+                    section_area = design['section']['b'] * design['section']['h']
+                    ok_score = (steel_area, size_max_idx, section_area, -summary['max_ratio'])
+                    if best_ok_design is None or ok_score < best_ok_score:
+                        best_ok_design = design
+                        best_ok_score = ok_score
+                    continue
+                better = False
+                if metric < best_metric - 1e-6:
+                    better = True
+                elif abs(metric - best_metric) <= 1e-6:
+                    if spacing_ok and not best_spacing:
+                        better = True
+                    elif spacing_ok == best_spacing and best_design is not None:
+                        area_curr = design['section']['b'] * design['section']['h']
+                        area_best = best_design['section']['b'] * best_design['section']['h']
+                        if area_curr < area_best - 1e-6:
+                            better = True
+                if better:
+                    best_design = design
+                    best_metric = metric
+                    best_spacing = spacing_ok
+        if best_ok_design is not None:
+            return best_ok_design
+        return best_design
 
 
-def select_column_design(demand_data, section_candidates, rebar_combos):
-    best_design = None
-    best_metric = np.inf
-    best_spacing = False
-    for dims in section_candidates:
-        for sizes in rebar_combos:
-            design = evaluate_column_candidate(demand_data, dims, sizes)
+    def merge_column_demand_data(datasets):
+        merged = {'i': {}, 'j': {}, 'meta': {}}
+        counters = {'i': 0, 'j': 0}
+        for data in datasets:
+            meta = data.get('meta', {})
+            for end in ('i', 'j'):
+                for combo, values in data[end].items():
+                    counters[end] += 1
+                    suffix = f"C{meta.get('ix', '?')}N{meta.get('iz', '?')}"
+                    key = f"{combo}_{suffix}_{end.upper()}{counters[end]}"
+                    merged[end][key] = dict(values)
+        return merged
+
+
+    column_rebar_combos = generate_column_rebar_combos(column_bar_order,
+                                                       column_default_bar_sizes,
+                                                       column_pattern)
+
+    def find_column_design_for_levels(aggregated_demand, levels):
+        best_attempt = None
+        level_str = ', '.join(str(lvl) for lvl in levels)
+        for step_limit in range(column_section_max_steps,
+                                column_section_max_steps + column_section_extra_steps + 1):
+            candidates = generate_column_section_candidates(sec_col_b, sec_col_h,
+                                                            column_section_increment,
+                                                            step_limit)
+            design = select_column_design(aggregated_demand,
+                                          candidates,
+                                          column_rebar_combos)
             if design is None:
                 continue
-            summary = design['summary']
-            metric = summary['max_ratio']
-            spacing_ok = summary['spacing_ok']
-            if summary['ok']:
+            best_attempt = design
+            if design['summary']['ok']:
                 return design
-            better = False
-            if metric < best_metric - 1e-6:
-                better = True
-            elif abs(metric - best_metric) <= 1e-6:
-                if spacing_ok and not best_spacing:
-                    better = True
-                elif spacing_ok == best_spacing and best_design is not None:
-                    area_curr = design['section']['b'] * design['section']['h']
-                    area_best = best_design['section']['b'] * best_design['section']['h']
-                    if area_curr < area_best - 1e-6:
-                        better = True
-            if better:
-                best_design = design
-                best_metric = metric
-                best_spacing = spacing_ok
-    return best_design
+        if best_attempt is None:
+            raise RuntimeError(f"No fue posible evaluar un diseño de columna para los niveles {level_str}.")
+        dims = best_attempt['section']
+        raise RuntimeError(
+            "No se obtuvo un diseño de columna que cumpla tras incrementar la sección hasta "
+            f"{dims['b']:.2f} m para los niveles {level_str}."
+        )
 
+    column_level_groups = build_column_level_groups(nz, group_size=3)
+    column_designs = {}
+    for levels in column_level_groups:
+        group_columns = [(ele, ix, iy, iz) for (ele, ix, iy, iz) in columns if iz in levels]
+        if not group_columns:
+            continue
+        aggregated_column_demand = merge_column_demand_data(
+            column_combo_forces[ele] for (ele, _, _, _) in group_columns
+        )
+        group_design = find_column_design_for_levels(aggregated_column_demand, levels)
+        shared_dims = (group_design['section']['b'], group_design['section']['h'])
+        shared_sizes = group_design['summary']['rebar_sizes']
 
-column_section_candidates = generate_column_section_candidates(sec_col_b, sec_col_h,
-                                                                column_section_increment,
-                                                                column_section_max_steps)
-column_rebar_combos = generate_column_rebar_combos(column_bar_order,
-                                                   column_default_bar_sizes,
-                                                   column_pattern)
-
-column_designs = {}
-for (ele, ix, iy, iz) in columns:
-    demand_data = column_combo_forces[ele]
-    design = select_column_design(demand_data, column_section_candidates, column_rebar_combos)
-    if design is None:
-        raise RuntimeError(f"No se pudo dimensionar la columna {ele} con las combinaciones disponibles.")
-    meta = demand_data['meta']
-    design['summary'].update({
-        'ix': ix,
-        'iy': iy,
-        'nivel_top': iz,
-        'nivel_bottom': iz - 1,
-        'z_top': meta['z_top'],
-        'z_bottom': meta['z_bottom']
-    })
-    column_designs[ele] = design
-
-displacement_envelope = {iz: {'UX_max': -np.inf, 'UX_min': np.inf,
-                              'UY_max': -np.inf, 'UY_min': np.inf,
-                              'RZ_max': -np.inf, 'RZ_min': np.inf}
-                         for iz in floor_master}
-columns_sorted = sorted(columns, key=lambda item: column_designs[item[0]]['summary']['max_ratio'], reverse=True)
-column_summary_rows = []
-for (ele, ix, iy, iz) in columns_sorted:
-    summary = column_designs[ele]['summary']
-    status = 'OK' if summary['ok'] else 'No cumple'
-    column_summary_rows.append([
-        ele,
-        f"({ix},{iy})",
-        f"{summary['nivel_bottom']} -> {summary['nivel_top']}",
-        f"{summary['Pu_max_comp']:.2f}",
-        f"{summary['Pu_min_ten']:.2f}",
-        f"{summary['max_ratio']:.2f}",
-        status
-    ])
-
-column_summary_chunks = chunk_rows(column_summary_rows, COLUMN_SUMMARY_ROWS_PER_PAGE)
-drift_envelope = {iz: {'X_max': -np.inf, 'X_min': np.inf,
-                       'Y_max': -np.inf, 'Y_min': np.inf}
-                  for iz in floor_master}
-for combo, factors in load_combinations.items():
-    combo_disp = {}
-    for iz, node in floor_master.items():
-        ux = uy = rz = 0.0
-        for case, coef in factors.items():
-            disp = case_results[case]['displacements'][iz]
-            ux += coef * disp[0]
-            uy += coef * disp[1]
-            rz += coef * disp[2]
-        combo_disp[iz] = (ux, uy, rz)
-        env = displacement_envelope[iz]
-        env['UX_max'] = max(env['UX_max'], ux)
-        env['UX_min'] = min(env['UX_min'], ux)
-        env['UY_max'] = max(env['UY_max'], uy)
-        env['UY_min'] = min(env['UY_min'], uy)
-        env['RZ_max'] = max(env['RZ_max'], rz)
-        env['RZ_min'] = min(env['RZ_min'], rz)
+        for (ele, ix, iy, iz) in group_columns:
+            demand_data = column_combo_forces[ele]
+            design = evaluate_column_candidate(demand_data, shared_dims, shared_sizes)
+            if design is None or not design['summary']['ok']:
+                level_str = ', '.join(str(lvl) for lvl in levels)
+                raise RuntimeError(
+                    "La columna {} (nivel {}) no cumple con la sección y refuerzo "
+                    "compartidos seleccionados para los niveles {}."
+                    .format(ele, iz, level_str)
+                )
+            meta = demand_data['meta']
+            design['summary'].update({
+                'ix': ix,
+                'iy': iy,
+                'nivel_top': iz,
+                'nivel_bottom': iz - 1,
+                'z_top': meta['z_top'],
+                'z_bottom': meta['z_bottom'],
+                'group_levels': tuple(levels)
+            })
+            column_designs[ele] = design
+    
+    displacement_envelope = {iz: {'UX_max': -np.inf, 'UX_min': np.inf,
+                                  'UY_max': -np.inf, 'UY_min': np.inf,
+                                  'RZ_max': -np.inf, 'RZ_min': np.inf}
+                             for iz in floor_master}
+    columns_sorted = sorted(columns, key=lambda item: column_designs[item[0]]['summary']['max_ratio'], reverse=True)
+    column_summary_rows = []
+    for (ele, ix, iy, iz) in columns_sorted:
+        summary = column_designs[ele]['summary']
+        status = 'OK' if summary['ok'] else 'No cumple'
+        column_summary_rows.append([
+            ele,
+            f"({ix},{iy})",
+            f"{summary['nivel_bottom']} -> {summary['nivel_top']}",
+            f"{summary['Pu_max_comp']:.2f}",
+            f"{summary['Pu_min_ten']:.2f}",
+            f"{summary['max_ratio']:.2f}",
+            status
+        ])
+    
+    column_summary_chunks = chunk_rows(column_summary_rows, COLUMN_SUMMARY_ROWS_PER_PAGE)
+    drift_envelope = {iz: {'X_max': -np.inf, 'X_min': np.inf,
+                           'Y_max': -np.inf, 'Y_min': np.inf}
+                      for iz in floor_master}
+    for combo, factors in load_combinations.items():
+        combo_disp = {}
+        for iz, node in floor_master.items():
+            ux = uy = rz = 0.0
+            for case, coef in factors.items():
+                disp = case_results[case]['displacements'][iz]
+                ux += coef * disp[0]
+                uy += coef * disp[1]
+                rz += coef * disp[2]
+            combo_disp[iz] = (ux, uy, rz)
+            env = displacement_envelope[iz]
+            env['UX_max'] = max(env['UX_max'], ux)
+            env['UX_min'] = min(env['UX_min'], ux)
+            env['UY_max'] = max(env['UY_max'], uy)
+            env['UY_min'] = min(env['UY_min'], uy)
+            env['RZ_max'] = max(env['RZ_max'], rz)
+            env['RZ_min'] = min(env['RZ_min'], rz)
+        for iz in range(1, nz+1):
+            ux_curr, uy_curr, _ = combo_disp.get(iz, (0.0, 0.0, 0.0))
+            ux_prev, uy_prev = (0.0, 0.0) if iz == 1 else combo_disp.get(iz-1, (0.0, 0.0, 0.0))[:2]
+            drift_x = ux_curr - ux_prev
+            drift_y = uy_curr - uy_prev
+            env = drift_envelope[iz]
+            env['X_max'] = max(env['X_max'], drift_x)
+            env['X_min'] = min(env['X_min'], drift_x)
+            env['Y_max'] = max(env['Y_max'], drift_y)
+            env['Y_min'] = min(env['Y_min'], drift_y)
+    
+    dominant_mode_X = max(modal_X['modes'], key=lambda m: m['mass_ratio']) if modal_X['modes'] else None
+    dominant_mode_Y = max(modal_Y['modes'], key=lambda m: m['mass_ratio']) if modal_Y['modes'] else None
+    mass_ratio_total_X = modal_X['modes'][-1]['cum_mass_ratio'] if modal_X['modes'] else 0.0
+    mass_ratio_total_Y = modal_Y['modes'][-1]['cum_mass_ratio'] if modal_Y['modes'] else 0.0
+    
+    roof_disp_x = roof_disp_y = 0.0
+    if nz in displacement_envelope:
+        roof_data = displacement_envelope[nz]
+        roof_disp_x = max(abs(roof_data['UX_max']), abs(roof_data['UX_min']))
+        roof_disp_y = max(abs(roof_data['UY_max']), abs(roof_data['UY_min']))
+    
+    max_drift_ratio_x = 0.0
+    max_drift_ratio_y = 0.0
     for iz in range(1, nz+1):
-        ux_curr, uy_curr, _ = combo_disp.get(iz, (0.0, 0.0, 0.0))
-        ux_prev, uy_prev = (0.0, 0.0) if iz == 1 else combo_disp.get(iz-1, (0.0, 0.0, 0.0))[:2]
-        drift_x = ux_curr - ux_prev
-        drift_y = uy_curr - uy_prev
         env = drift_envelope[iz]
-        env['X_max'] = max(env['X_max'], drift_x)
-        env['X_min'] = min(env['X_min'], drift_x)
-        env['Y_max'] = max(env['Y_max'], drift_y)
-        env['Y_min'] = min(env['Y_min'], drift_y)
-
-dominant_mode_X = max(modal_X['modes'], key=lambda m: m['mass_ratio']) if modal_X['modes'] else None
-dominant_mode_Y = max(modal_Y['modes'], key=lambda m: m['mass_ratio']) if modal_Y['modes'] else None
-mass_ratio_total_X = modal_X['modes'][-1]['cum_mass_ratio'] if modal_X['modes'] else 0.0
-mass_ratio_total_Y = modal_Y['modes'][-1]['cum_mass_ratio'] if modal_Y['modes'] else 0.0
-
-roof_disp_x = roof_disp_y = 0.0
-if nz in displacement_envelope:
-    roof_data = displacement_envelope[nz]
-    roof_disp_x = max(abs(roof_data['UX_max']), abs(roof_data['UX_min']))
-    roof_disp_y = max(abs(roof_data['UY_max']), abs(roof_data['UY_min']))
-
-max_drift_ratio_x = 0.0
-max_drift_ratio_y = 0.0
-for iz in range(1, nz+1):
-    env = drift_envelope[iz]
-    drift_x = max(abs(env['X_max']), abs(env['X_min']))
-    drift_y = max(abs(env['Y_max']), abs(env['Y_min']))
-    h = H[iz-1] if iz-1 < len(H) else 1.0
-    if h > 0:
-        max_drift_ratio_x = max(max_drift_ratio_x, drift_x / h)
-        max_drift_ratio_y = max(max_drift_ratio_y, drift_y / h)
-
-base_shear_x = abs(modal_X['base_shear'])
-base_shear_y = abs(modal_Y['base_shear'])
-base_shear_x_ton = base_shear_x * kN_TO_TON
-base_shear_y_ton = base_shear_y * kN_TO_TON
-total_mass_ton = total_weight / g_grav
-total_weight_ton = total_weight * kN_TO_TON
-Tx1 = dominant_mode_X['T'] if dominant_mode_X else 0.0
-Ty1 = dominant_mode_Y['T'] if dominant_mode_Y else 0.0
-mode_mass_x_pct = dominant_mode_X['mass_ratio'] * 100 if dominant_mode_X else 0.0
-mode_mass_y_pct = dominant_mode_Y['mass_ratio'] * 100 if dominant_mode_Y else 0.0
-mass_ratio_total_X_pct = mass_ratio_total_X * 100
-mass_ratio_total_Y_pct = mass_ratio_total_Y * 100
-drift_x_pct = max_drift_ratio_x * 100
-drift_y_pct = max_drift_ratio_y * 100
-roof_disp_x_mm = roof_disp_x * 1000
-roof_disp_y_mm = roof_disp_y * 1000
+        drift_x = max(abs(env['X_max']), abs(env['X_min']))
+        drift_y = max(abs(env['Y_max']), abs(env['Y_min']))
+        h = H[iz-1] if iz-1 < len(H) else 1.0
+        if h > 0:
+            max_drift_ratio_x = max(max_drift_ratio_x, drift_x / h)
+            max_drift_ratio_y = max(max_drift_ratio_y, drift_y / h)
+    
+    base_shear_x = abs(modal_X['base_shear'])
+    base_shear_y = abs(modal_Y['base_shear'])
+    base_shear_x_ton = base_shear_x * kN_TO_TON
+    base_shear_y_ton = base_shear_y * kN_TO_TON
+    total_mass_ton = total_weight / g_grav
+    total_weight_ton = total_weight * kN_TO_TON
+    Tx1 = dominant_mode_X['T'] if dominant_mode_X else 0.0
+    Ty1 = dominant_mode_Y['T'] if dominant_mode_Y else 0.0
+    mode_mass_x_pct = dominant_mode_X['mass_ratio'] * 100 if dominant_mode_X else 0.0
+    mode_mass_y_pct = dominant_mode_Y['mass_ratio'] * 100 if dominant_mode_Y else 0.0
+    mass_ratio_total_X_pct = mass_ratio_total_X * 100
+    mass_ratio_total_Y_pct = mass_ratio_total_Y * 100
+    drift_x_pct = max_drift_ratio_x * 100
+    drift_y_pct = max_drift_ratio_y * 100
+    roof_disp_x_mm = roof_disp_x * 1000
+    roof_disp_y_mm = roof_disp_y * 1000
 # ------------------ RESPUESTAS Y DIBUJOS ------------------
 def ele_nodes(e):
     i,j = ops.eleNodes(e)
@@ -2081,7 +2418,7 @@ def page_beam(ele, tag_txt, env):
     ax2.set_xlim(-0.02 * L, 1.02 * L)
     ax2.set_ylim(-1.25 * Myabs, 1.25 * Myabs)
     ax2.set_xlabel('x local [m]')
-    ax2.set_ylabel('$M_y$ [t-m]')
+    ax2.set_ylabel('$M_y$ [Ton.m]')
     ax2.grid(True, ls=':', alpha=0.35)
 
     Vmax = np.max(V_pos)
@@ -2089,7 +2426,7 @@ def page_beam(ele, tag_txt, env):
     Mmax = np.max(M_pos)
     Mmin = np.min(M_neg)
     footer = (f"L={L:.3f}  Vmax={Vmax:.3f} t  Vmin={Vmin:.3f} t  "
-              f"Mmax={Mmax:.3f} t-m  Mmin={Mmin:.3f} t-m")
+              f"Mmax={Mmax:.3f} Ton.m  Mmin={Mmin:.3f} Ton.m")
     fig.subplots_adjust(left=PAGE_LEFT, right=PAGE_RIGHT,
                         top=PAGE_TOP - 0.03, bottom=PAGE_BOTTOM + 0.08)
     return fig, footer
@@ -2098,7 +2435,8 @@ def page_beam(ele, tag_txt, env):
 def _beam_layout_from_option(design_face):
     opt = design_face['option']
     if opt is None:
-        return {'count': 0, 'diam': beam_bar_sizes['N6']}
+        default_diam = next(iter(beam_bar_sizes.values()))
+        return {'count': 0, 'diam': default_diam}
     return {'count': opt['count'], 'diam': opt['diam']}
 
 
@@ -2119,11 +2457,14 @@ def draw_beam_design_block(fig, slot_spec, ele, tag_txt):
     ax_info = fig.add_subplot(block[1, 0])
     ax_info.axis('off')
     ax_info.set_anchor('N')
+    fc_beam_kgcm2 = fc_beam * MPA_TO_KGF_CM2
+    fy_beam_kgcm2 = fy_beam * MPA_TO_KGF_CM2
     info_lines = [
-        f"fc'={fc_beam:.1f} MPa, fy={fy_beam:.0f} MPa, ϕ={phi_flex_beam:.2f}",
+        f"fc'={fc_beam_kgcm2:.0f} kg/cm², fy={fy_beam_kgcm2:.0f} kg/cm²",
+        f"E={ES_KG_CM2:.0f} kg/cm², ϕ={phi_flex_beam:.2f}",
         f"Sección {design['section']['b']:.2f}×{design['section']['h']:.2f} m",
         f"Recubrimiento={clear_cover_beam*1000:.0f} mm",
-        f"Mu(+)= {design['Mu_pos']:.2f} t-m  Mu(-)= {design['Mu_neg']:.2f} t-m",
+        f"Mu(+)= {design['Mu_pos']:.2f} Ton.m  Mu(-)= {design['Mu_neg']:.2f} Ton.m",
         f"Estado global: {'OK' if design['ok'] else 'No cumple'}"
     ]
     spacing_bottom = design['spacing']['bottom']
@@ -2167,7 +2508,7 @@ def draw_beam_design_block(fig, slot_spec, ele, tag_txt):
 
     ax_table = fig.add_subplot(block[2, 0])
     ax_table.axis('off')
-    table_cols = ['Cara', 'Mu [t-m]', 'ϕMn [t-m]', 'As req [cm²]', 'As min [cm²]',
+    table_cols = ['Cara', 'Mu [Ton.m]', 'ϕMn [Ton.m]', 'As req [cm²]', 'As min [cm²]',
                   'As prov [cm²]', 'Refuerzo', 'Demanda', 'Estado']
     table_rows = [
         format_face_row('Inferior (+)', bottom),
@@ -2216,7 +2557,7 @@ def build_beam_summary_page(chunk_rows, chunk_idx, chunk_total):
                      ha='left', va='top', fontsize=10)
     ax_table = fig.add_subplot(gs[1, 0])
     ax_table.axis('off')
-    table_cols = ['Ele', 'Orientación', 'Posición', 'Mu+ [t-m]', 'Mu- [t-m]',
+    table_cols = ['Ele', 'Orientación', 'Posición', 'Mu+ [Ton.m]', 'Mu- [Ton.m]',
                   'Ref. inf', 'Ref. sup', 'Demanda max', 'Estado']
     col_widths = [0.06, 0.08, 0.28, 0.10, 0.10, 0.11, 0.11, 0.09, 0.07]
     table = ax_table.table(cellText=chunk_rows, colLabels=table_cols,
@@ -2272,6 +2613,8 @@ def prepare_caption_registry():
         register_table(('column_combos', ele), f'Combinaciones de carga y verificaciones · Columna {tag_txt}')
         register_figure(('column_interaction_my', ele), f'Interacción My - Pu · Columna {tag_txt}')
         register_figure(('column_interaction_mz', ele), f'Interacción Mz - Pu · Columna {tag_txt}')
+    if nz >= 1:
+        register_figure(('drift_profile', 'global'), 'Deriva de entrepiso por nivel')
 
 
 def build_column_summary_page(chunk_rows, chunk_idx, chunk_total, section_desc, rebar_desc,
@@ -2290,6 +2633,8 @@ def build_column_summary_page(chunk_rows, chunk_idx, chunk_total, section_desc, 
     ax_text = fig.add_subplot(gs[0, 0])
     ax_text.axis('off')
     if chunk_idx == 0:
+        fc_col_kgcm2 = fc_col * MPA_TO_KGF_CM2
+        fy_col_kgcm2 = fy_col * MPA_TO_KGF_CM2
         summary_lines = [
             "Metodología: aproximación de Bresler basada en ACI 318-19 (ecuación 22.5.1.2).",
             f"Secciones adoptadas: {section_desc}.",
@@ -2299,7 +2644,7 @@ def build_column_summary_page(chunk_rows, chunk_idx, chunk_total, section_desc, 
             summary_lines.append(
                 f"As total entre {As_stats[0]:.2f} y {As_stats[1]:.2f} cm²; ρ entre {rho_stats[0]:.2f}% y {rho_stats[1]:.2f}%.")
         summary_lines.append(
-            f"Materiales: fc'={fc_col:.1f} MPa, fy={fy_col:.0f} MPa; φ_axial={phi_axial_col:.2f}.")
+            f"Materiales: fc'={fc_col_kgcm2:.0f} kg/cm², fy={fy_col_kgcm2:.0f} kg/cm², E={ES_KG_CM2:.0f} kg/cm²; φ_axial={phi_axial_col:.2f}.")
         if phi_stats:
             summary_lines.append(
                 f"Capacidad axial factorizada ϕPn0 entre {phi_stats[0]:.2f} y {phi_stats[1]:.2f} t.")
@@ -2359,11 +2704,11 @@ def page_column(ele, tag_txt, env):
 
     ax_my = fig.add_subplot(gs[2, 0])
     ax_my.set_title('Momento $M_y$ - envolvente', fontsize=11, weight='bold')
-    column_diagram_envelope(ax_my, z, My_pos, My_neg, color='tab:red', xlabel='$M_y$ [t·m]')
+    column_diagram_envelope(ax_my, z, My_pos, My_neg, color='tab:red', xlabel='$M_y$ [Ton.m]')
 
     ax_mz = fig.add_subplot(gs[2, 1])
     ax_mz.set_title('Momento $M_z$ - envolvente', fontsize=11, weight='bold')
-    column_diagram_envelope(ax_mz, z, Mz_pos, Mz_neg, color='tab:purple', xlabel='$M_z$ [t·m]', set_ylabel=False)
+    column_diagram_envelope(ax_mz, z, Mz_pos, Mz_neg, color='tab:purple', xlabel='$M_z$ [Ton.m]', set_ylabel=False)
 
     Vy_max = float(np.max(Vy_pos))
     Vy_min = float(np.min(Vy_neg))
@@ -2375,8 +2720,8 @@ def page_column(ele, tag_txt, env):
     Mz_min = float(np.min(Mz_neg))
     footer = (f"L={L:.3f}  Vy(+/-)=({Vy_max:.3f}, {Vy_min:.3f}) t  "
               f"Vz(+/-)=({Vz_max:.3f}, {Vz_min:.3f}) t  "
-              f"My(+/-)=({My_max:.3f}, {My_min:.3f}) t·m  "
-              f"Mz(+/-)=({Mz_max:.3f}, {Mz_min:.3f}) t·m")
+              f"My(+/-)=({My_max:.3f}, {My_min:.3f}) Ton.m  "
+              f"Mz(+/-)=({Mz_max:.3f}, {Mz_min:.3f}) Ton.m")
     return fig, footer
 
 
@@ -2394,8 +2739,7 @@ def page_column_design(ele, tag_txt):
     def plot_interaction(ax, axis_key, title):
         curve = design['curves']['interaction'][axis_key]
         moment_key = 'My' if axis_key == 'y' else 'Mz'
-        ratio_key = 'ratio_y' if axis_key == 'y' else 'ratio_z'
-        xlabel = 'My [t-m]' if axis_key == 'y' else 'Mz [t-m]'
+        xlabel = 'My [Ton.m]' if axis_key == 'y' else 'Mz [Ton.m]'
         ax.set_title(title, fontsize=11, weight='bold', pad=10)
         ax.plot(curve['Mn'], curve['Pn'], color='tab:blue', lw=2.0, label='Pn-Mn (ϕ=1.0)')
         ax.plot(-curve['Mn'], curve['Pn'], color='tab:blue', lw=2.0)
@@ -2407,13 +2751,14 @@ def page_column_design(ele, tag_txt):
 
         demand_moments = []
         demand_axial = []
+        ratio_limit = summary.get('ratio_limit', 1.0)
         for combo in combo_names:
             for end_key in ('i', 'j'):
                 data = checks[end_key][combo]
                 Pu = data['Pu']
                 M_val = data[moment_key]
-                ratio_val = data[ratio_key]
-                ok_point = ratio_val <= 1.0 + 1e-6
+                ratio_val = data['ratio']
+                ok_point = ratio_val <= ratio_limit + 1e-6
                 point_color = 'tab:green' if ok_point else 'tab:red'
                 ax.scatter(M_val, Pu, color=point_color, marker='o', edgecolor='none', s=8, zorder=4)
                 demand_moments.append(abs(M_val))
@@ -2478,14 +2823,22 @@ def page_column_design(ele, tag_txt):
     ax_info = fig.add_subplot(gs[1, 0])
     ax_info.axis('off')
     ax_info.set_anchor('N')
+    fc_col_kgcm2 = fc_col * MPA_TO_KGF_CM2
+    fy_col_kgcm2 = fy_col * MPA_TO_KGF_CM2
     info_lines = [
         f"Ubicación: nivel {summary['nivel_bottom']} → {summary['nivel_top']} | z={summary['z_bottom']:.2f}→{summary['z_top']:.2f} m",
-        f"fc'={fc_col:.1f} MPa, fy={fy_col:.0f} MPa, Es={Es_col/1000:.0f} GPa",
+        f"fc'={fc_col_kgcm2:.0f} kg/cm², fy={fy_col_kgcm2:.0f} kg/cm², E={ES_KG_CM2:.0f} kg/cm²",
         f"Sección {design['section']['b']:.2f}×{design['section']['h']:.2f} m  Recubrimiento={clear_cover_col*1000:.0f} mm",
         f"As={summary['As_total']*1e4:.2f} cm² ρ={summary['rho']*100:.2f}%",
         f"ϕPn0={phiPn0:.2f} t  Pu,max={summary['Pu_max_comp']:.2f} t  Pu,min={summary['Pu_min_ten']:.2f} t",
-        f"Índice max Bresler={summary['max_ratio']:.2f} ({'OK' if summary['strength_ok'] else 'No cumple'})"
+        ("Índice max Bresler={:.2f} (límite {:.3f})".format(summary['max_ratio'], summary['ratio_limit']) +
+         f" → {'OK' if summary['strength_ok'] else 'No cumple'}"),
+        f"My/ϕMn max={summary['max_ratio_y']:.2f}  Mz/ϕMn max={summary['max_ratio_z']:.2f}"
     ]
+    group_levels = summary.get('group_levels')
+    if group_levels:
+        group_text = ", ".join(str(lvl) for lvl in group_levels)
+        info_lines.insert(1, f"Niveles con diseño común: {group_text}")
     info_lines.extend(rebar_lines)
     if spacing_line:
         info_lines.append(spacing_line)
@@ -2494,7 +2847,7 @@ def page_column_design(ele, tag_txt):
 
     ax_table = fig.add_subplot(gs[2, 0])
     ax_table.axis('off')
-    table_cols = ['Sección', 'Combo', 'Pu [t]', 'My [t-m]', 'Mz [t-m]', 'alpha', 'Índice Bresler', 'My/ϕMn', 'Mz/ϕMn']
+    table_cols = ['Sección', 'Combo', 'Pu [t]', 'My [Ton.m]', 'Mz [Ton.m]', 'alpha', 'Índice Bresler', 'My/ϕMn', 'Mz/ϕMn']
     table_rows = []
     for end_key, end_label in [('i', 'Base'), ('j', 'Cabeza')]:
         for combo in combo_names:
@@ -2550,252 +2903,320 @@ def page_column_design(ele, tag_txt):
     return fig1, fig2
 
 
+def build_drift_profile_page(drift_envelope, story_heights):
+    fig = plt.figure(figsize=(8.27, 11.69))
+    apply_page_margins(fig)
+    fig.suptitle('Deriva por Piso', fontsize=14, weight='bold', y=PAGE_HEADER_Y)
+    fig.text((PAGE_LEFT + PAGE_RIGHT) / 2, PAGE_SUBHEADER_Y,
+             'Perfil de derivas entrepiso (direcciones X e Y)',
+             ha='center', va='center', fontsize=11)
+    fig.subplots_adjust(top=PAGE_SUBHEADER_Y - 0.07)
+
+    ax = fig.add_subplot(1, 1, 1)
+    floors = np.arange(0, nz + 1)
+    drift_x = [0.0]
+    drift_y = [0.0]
+    max_x = 0.0
+    max_y = 0.0
+    max_floor_x = 0
+    max_floor_y = 0
+    for iz in range(1, nz + 1):
+        env = drift_envelope.get(iz, {})
+        drift_story_x = max(abs(env.get('X_max', 0.0)), abs(env.get('X_min', 0.0)))
+        drift_story_y = max(abs(env.get('Y_max', 0.0)), abs(env.get('Y_min', 0.0)))
+        h = story_heights[iz - 1] if iz - 1 < len(story_heights) else 1.0
+        if h <= 0.0:
+            h = 1.0
+        ratio_x = (drift_story_x / h) * 1000.0
+        ratio_y = (drift_story_y / h) * 1000.0
+        drift_x.append(ratio_x)
+        drift_y.append(ratio_y)
+        if ratio_x > max_x:
+            max_x = ratio_x
+            max_floor_x = iz
+        if ratio_y > max_y:
+            max_y = ratio_y
+            max_floor_y = iz
+
+    ax.plot(drift_x, floors, marker='o', color='tab:blue', lw=2.0,
+            label='Deriva dirección X')
+    ax.plot(drift_y, floors, marker='o', color='tab:orange', lw=2.0,
+            label='Deriva dirección Y')
+    ax.set_xlabel('Deriva [‰]')
+    ax.set_ylabel('Nivel')
+    ax.set_yticks(floors)
+    ax.grid(True, ls=':', alpha=0.45)
+    limit = max(drift_x + drift_y)
+    if limit <= 0.0:
+        limit = 1.0
+    ax.set_xlim(0.0, limit * 1.15)
+    ax.set_ylim(0.0, max(floors) + 0.2)
+    ax.legend(loc='lower right', fontsize=10)
+    ax.text(0.02, 0.98,
+            f"Máx deriva X: {max_x:.2f}‰ (nivel {max_floor_x})\n"
+            f"Máx deriva Y: {max_y:.2f}‰ (nivel {max_floor_y})",
+            transform=ax.transAxes, ha='left', va='top', fontsize=9.5,
+            bbox=dict(boxstyle='round,pad=0.3', facecolor='white', alpha=0.8, edgecolor='0.8'))
+    ax.text(0.5, -FIGURE_CAPTION_GAP,
+            figure_caption(('drift_profile', 'global')),
+            transform=ax.transAxes, ha='center', va='top', fontsize=9)
+    return fig
+
+
 # ------------------ CONSTRUCCIÓN DEL PDF A4 ------------------
-prepare_caption_registry()
-reset_page_counter()
-
-
-def _append_plan(title, subtitle='', level=1):
-    page_outline_plan.append({'title': title, 'subtitle': subtitle, 'level': level})
-
-
-_append_plan('Portada', 'Datos generales del proyecto', level=1)
-_append_plan('Vistas Generales', 'Perfiles ortogonales y vista 3D', level=1)
-for iz in range(1, nz+1):
-    subtitle = f'nivel {iz} · z={Z[iz-1]:.2f}→{Z[iz]:.2f} m'
-    _append_plan(f'Planta Nivel {iz}', subtitle, level=2)
-_append_plan('Espectro Modal', 'Espectro E.030 y modos dominantes', level=1)
-for (ele, iz, iy, ix) in beamsX:
-    tag = f'nivel {iz}, y={iy}, vano x={ix}'
-    _append_plan(f'Viga-X ele {ele}', tag, level=2)
-for (ele, iz, ix, iy) in beamsY:
-    tag = f'nivel {iz}, x={ix}, vano y={iy}'
-    _append_plan(f'Viga-Y ele {ele}', tag, level=2)
-if beam_summary_chunks:
-    for idx in range(len(beam_summary_chunks)):
-        subtitle = 'Flexión unidireccional por elemento'
-        if len(beam_summary_chunks) > 1:
-            subtitle += f' · Parte {idx + 1}'
-        level = 1 if idx == 0 else 2
-        _append_plan('Diseño de Vigas - Resumen', subtitle, level=level)
-for idx in range(0, len(ordered_beams), 2):
-    batch = ordered_beams[idx:idx+2]
-    tags = [tag for (_, _, tag) in batch]
-    subtitle = ' · '.join(tags)
-    _append_plan('Diseño de Vigas - Detalle', subtitle, level=2)
-for (ele, ix, iy, iz) in columns:
-    tag = f'(x={ix}, y={iy}, piso {iz}, ele={ele})'
-    _append_plan(f'Columna ele {ele} - Envolventes', tag, level=2)
-if column_summary_chunks:
-    for idx in range(len(column_summary_chunks)):
-        subtitle = 'Demandas Bresler y estado'
-        if len(column_summary_chunks) > 1:
-            subtitle += f' · Parte {idx + 1}'
-        level = 1 if idx == 0 else 2
-        _append_plan('Diseño de Columnas - Resumen', subtitle, level=level)
-for (ele, ix, iy, iz) in columns_sorted:
-    tag = f'(x={ix}, y={iy}, piso {iz}, ele={ele})'
-    _append_plan(f'Columna ele {ele} - Propiedades', tag, level=2)
-    _append_plan(f'Columna ele {ele} - Diagramas', tag, level=2)
-
-
-plan_iter = iter(page_outline_plan)
-
-with PdfPages(PDF_NAME) as pdf:
-    # Portada
-    page_info = next(plan_iter)
-    fig = plt.figure(figsize=(8.27, 11.69))
-    apply_page_margins(fig)
-    fig.text((PAGE_LEFT + PAGE_RIGHT) / 2, PAGE_HEADER_Y,
-             "REPORTE DE PÓRTICO 3D", ha='center', fontsize=20, weight='bold')
-    gamma_conc_t = gamma_conc * kN_TO_TON
-    q_losa_t = q_losa * kN_TO_TON
-    q_acab_t = q_acab * kN_TO_TON
-    q_tabiq_t = q_tabiq * kN_TO_TON
-    qv_t = [val * kN_TO_TON for val in qv]
-    span_x_desc = ", ".join(f"{val:.2f} m" for val in Lx)
-    span_y_desc = ", ".join(f"{val:.2f} m" for val in Ly)
-    level_desc = ", ".join(f"{val:.2f} m" for val in H)
-    qv_desc = ", ".join(f"{val:.3f} t/m²" for val in qv_t)
-
-    info_header = f"Fecha: {datetime.now():%Y-%m-%d %H:%M}"
-
-    column_sections_desc = ", ".join(
-        f"{vals['section']['b']:.2f}×{vals['section']['h']:.2f} m"
-        for vals in sorted({
-            (design['section']['b'], design['section']['h']): design
-            for design in column_designs.values()
-        }.values(), key=lambda item: (item['section']['b'] * item['section']['h'], item['section']['b']))
-    )
-    beam_sections_desc = ", ".join(
-        f"{b:.2f}×{h:.2f} m"
-        for (b, h) in sorted({(design['section']['b'], design['section']['h'])
-                              for design in beam_design_results.values()},
-                             key=lambda item: (item[0] * item[1], item[0]))
-    )
-    paragraph_1 = (
-        f"El pórtico 3D paramétrico (OpenSeesPy) se compone de {nx} vanos en X (∑Lx={sum(Lx):.2f} m; tramos {span_x_desc}) y "
-        f"{ny} vanos en Y (∑Ly={sum(Ly):.2f} m; tramos {span_y_desc}), distribuidos en {nz} niveles con alturas {level_desc}. "
-        f"Las columnas rectangulares adoptan secciones {column_sections_desc} y las vigas {beam_sections_desc} "
-        f"(ancho tributario en planta={beam_plan_width:.2f} m). Los apoyos base se modelan como {base_fix} (restricciones aplicadas en la base)."
-    )
-
-    paragraph_2 = (
-        f"La losa de espesor t_losa={t_losa:.3f} m y peso específico γ={gamma_conc_t:.3f} t/m³ produce q_losa={q_losa_t:.3f} t/m². "
-        f"A ello se añaden acabados q_acab={q_acab_t:.3f} t/m², tabiquería q_tabiq={q_tabiq_t:.3f} t/m² y cargas vivas reducidas q_viva=({qv_desc}). "
-        f"Se consideran los niveles cargados {loaded_levels} para el análisis gravitacional y sísmico."
-    )
-
-    paragraph_3 = (
-        f"El peso sísmico equivalente asciende a {total_weight_ton:.2f} t (masa={total_mass_ton:.2f} t) con ψ_live={psi_live:.2f}. "
-        f"Los parámetros del espectro E.030 son Z={Z_sismo:.2f}, U={U_importancia:.2f}, S={S_suelo:.2f}, R={R_respuesta:.2f}, Tp={Tp:.2f} s y Tl={Tl:.2f} s. "
-        f"Los modos fundamentales resultan T₁x={Tx1:.3f} s y T₁y={Ty1:.3f} s, con participaciones de masa de {mode_mass_x_pct:.1f}% y {mode_mass_y_pct:.1f}% (acumulado {mass_ratio_total_X_pct:.1f}% y {mass_ratio_total_Y_pct:.1f}%). "
-        f"Los cortantes basales son Vbx={base_shear_x_ton:.2f} t y Vby={base_shear_y_ton:.2f} t, mientras que las derivas máximas de entrepiso alcanzan {drift_x_pct:.2f}% en X y {drift_y_pct:.2f}% en Y con desplazamientos de cubierta Δtecho-X={roof_disp_x_mm:.1f} mm y Δtecho-Y={roof_disp_y_mm:.1f} mm."
-    )
-
-    wrapped_paragraphs = [textwrap.fill(p, width=110) for p in (paragraph_1, paragraph_2, paragraph_3)]
-    info = "\n\n".join([info_header] + wrapped_paragraphs)
-    fig.text(PAGE_LEFT, PAGE_TOP - 0.06, info, ha='left', va='top', fontsize=10)
-    ax3d = fig.add_subplot(2,1,2, projection='3d')
-    ax3d.set_title('Vista 3D (general)', fontsize=12)
-    draw_frame_3d(ax3d)
-    finalize_page(pdf, fig, page_info)
-
-    # Vistas globales (perfiles y 3D con cargas)
-    page_info = next(plan_iter)
-    fig = plt.figure(figsize=(8.27, 11.69))
-    apply_page_margins(fig)
-    gs  = fig.add_gridspec(2,2, hspace=0.35, wspace=0.25)
-    # Perfil XZ
-    axXZ = fig.add_subplot(gs[0,0])
-    axXZ.set_title('Perfil-X (proyección X–Z)', fontsize=11, weight='bold')
-    for ix in range(nx+1):
-        for iz in range(1, nz+1):
-            axXZ.plot([X[ix], X[ix]], [Z[iz-1], Z[iz]], color='k', lw=2)
+if __name__ == '__main__':
+    prepare_caption_registry()
+    reset_page_counter()
+    
+    
+    def _append_plan(title, subtitle='', level=1):
+        page_outline_plan.append({'title': title, 'subtitle': subtitle, 'level': level})
+    
+    
+    _append_plan('Portada', 'Datos generales del proyecto', level=1)
+    _append_plan('Vistas Generales', 'Perfiles ortogonales y vista 3D', level=1)
     for iz in range(1, nz+1):
-        for ix in range(nx):
-            axXZ.plot([X[ix], X[ix+1]], [Z[iz], Z[iz]], color='0.3', lw=2)
-    axXZ.set_xlim(-0.5, X[-1]+0.5); axXZ.set_ylim(-0.2, Z[-1]+0.8)
-    axXZ.set_xlabel('X [m]'); axXZ.set_ylabel('Z [m]'); axXZ.grid(True, ls=':', alpha=0.35)
-    # Perfil YZ
-    axYZ = fig.add_subplot(gs[0,1])
-    axYZ.set_title('Perfil-Y (proyección Y–Z)', fontsize=11, weight='bold')
-    for iy in range(ny+1):
-        for iz in range(1, nz+1):
-            axYZ.plot([Y[iy], Y[iy]], [Z[iz-1], Z[iz]], color='k', lw=2)
-    for iz in range(1, nz+1):
-        for iy in range(ny):
-            axYZ.plot([Y[iy], Y[iy+1]], [Z[iz], Z[iz]], color='0.3', lw=2)
-    axYZ.set_xlim(-0.5, Y[-1]+0.5); axYZ.set_ylim(-0.2, Z[-1]+0.8)
-    axYZ.set_xlabel('Y [m]'); axYZ.set_ylabel('Z [m]'); axYZ.grid(True, ls=':', alpha=0.35)
-    # 3D general
-    ax3d1 = fig.add_subplot(gs[1,0], projection='3d')
-    ax3d1.set_title('3D', fontsize=11, weight='bold')
-    draw_frame_3d(ax3d1)
-    # 3D con CARGAS aplicadas (flechas proporcionales a w)
-    ax3d2 = fig.add_subplot(gs[1,1], projection='3d')
-    draw_frame_3d_with_loads(ax3d2)
-    finalize_page(pdf, fig, page_info)
+        subtitle = f'nivel {iz} · z={Z[iz-1]:.2f}→{Z[iz]:.2f} m'
+        _append_plan(f'Planta Nivel {iz}', subtitle, level=2)
+    _append_plan('Espectro Modal', 'Espectro E.030 y modos dominantes', level=1)
+    for (ele, iz, iy, ix) in beamsX:
+        tag = f'nivel {iz}, y={iy}, vano x={ix}'
+        _append_plan(f'Viga-X ele {ele}', tag, level=2)
+    for (ele, iz, ix, iy) in beamsY:
+        tag = f'nivel {iz}, x={ix}, vano y={iy}'
+        _append_plan(f'Viga-Y ele {ele}', tag, level=2)
+    if beam_summary_chunks:
+        for idx in range(len(beam_summary_chunks)):
+            subtitle = 'Flexión unidireccional por elemento'
+            if len(beam_summary_chunks) > 1:
+                subtitle += f' · Parte {idx + 1}'
+            level = 1 if idx == 0 else 2
+            _append_plan('Diseño de Vigas - Resumen', subtitle, level=level)
+    for idx in range(0, len(ordered_beams), 2):
+        batch = ordered_beams[idx:idx+2]
+        tags = [tag for (_, _, tag) in batch]
+        subtitle = ' · '.join(tags)
+        _append_plan('Diseño de Vigas - Detalle', subtitle, level=2)
+    for (ele, ix, iy, iz) in columns:
+        tag = f'(x={ix}, y={iy}, piso {iz}, ele={ele})'
+        _append_plan(f'Columna ele {ele} - Envolventes', tag, level=2)
+    if column_summary_chunks:
+        for idx in range(len(column_summary_chunks)):
+            subtitle = 'Demandas Bresler y estado'
+            if len(column_summary_chunks) > 1:
+                subtitle += f' · Parte {idx + 1}'
+            level = 1 if idx == 0 else 2
+            _append_plan('Diseño de Columnas - Resumen', subtitle, level=level)
+    for (ele, ix, iy, iz) in columns_sorted:
+        tag = f'(x={ix}, y={iy}, piso {iz}, ele={ele})'
+        _append_plan(f'Columna ele {ele} - Propiedades', tag, level=2)
+        _append_plan(f'Columna ele {ele} - Diagramas', tag, level=2)
+    if nz >= 1:
+        _append_plan('Deriva por Piso', 'Derivas de entrepiso por nivel', level=1)
 
-    # Plantas por nivel (una pagina por nivel)
-    for iz in range(1, nz+1):
+
+    plan_iter = iter(page_outline_plan)
+    
+    with PdfPages(PDF_NAME) as pdf:
+        # Portada
         page_info = next(plan_iter)
-        zlev = Z[iz]
         fig = plt.figure(figsize=(8.27, 11.69))
         apply_page_margins(fig)
-        axP = fig.add_subplot(1,1,1)
-        draw_plan_level(axP, zlev)
-        fig.suptitle(f'Planta - Nivel {iz}', fontsize=14, weight='bold', y=PAGE_HEADER_Y)
-        finalize_page(pdf, fig, page_info)
-
-    # Espectro modal (antes de diagramas de elementos)
-    page_info = next(plan_iter)
-    fig, footer = page_spectrum(modal_X, modal_Y)
-    finalize_page(pdf, fig, page_info, footer_left=footer)
-
-    # Todas las VIGAS // X
-    for (ele, iz, iy, ix) in beamsX:
-        page_info = next(plan_iter)
-        tag = f"Viga-X (nivel {iz}, y={iy}, vano x={ix}, ele={ele})"
-        fig, footer = page_beam(ele, tag, beam_envelopes[ele])
-        finalize_page(pdf, fig, page_info, footer_left=footer)
-
-    # Todas las VIGAS // Y
-    for (ele, iz, ix, iy) in beamsY:
-        page_info = next(plan_iter)
-        tag = f"Viga-Y (nivel {iz}, x={ix}, vano y={iy}, ele={ele})"
-        fig, footer = page_beam(ele, tag, beam_envelopes[ele])
-        finalize_page(pdf, fig, page_info, footer_left=footer)
-
-    # Resumen de diseño de vigas
-    if beam_summary_chunks:
-        total = len(beam_summary_chunks)
-        for idx, chunk in enumerate(beam_summary_chunks):
-            page_info = next(plan_iter)
-            fig = build_beam_summary_page(chunk, idx, total)
-            finalize_page(pdf, fig, page_info)
-
-    # Paginas detalladas de diseño de vigas (ordenadas por demanda)
-    for idx in range(0, len(ordered_beams), 2):
-        page_info = next(plan_iter)
-        batch = ordered_beams[idx:idx+2]
-        entries = [(ele, tag) for (_, ele, tag) in batch]
-        fig = build_beam_design_page(entries)
-        if fig is not None:
-            finalize_page(pdf, fig, page_info)
-
-    # Todas las COLUMNAS
-    for (ele, ix, iy, iz) in columns:
-        page_info = next(plan_iter)
-        tag = f"(x={ix}, y={iy}, piso {iz}, ele={ele})"
-        fig, footer = page_column(ele, tag, column_envelopes[ele])
-        finalize_page(pdf, fig, page_info, footer_left=footer)
-
-    # Resumen de diseño de columnas (Bresler)
-    if column_summary_chunks:
-        section_set = sorted({(round(design['section']['b'], 2), round(design['section']['h'], 2))
-                              for design in column_designs.values()})
-        section_desc = ", ".join(f"{b:.2f}×{h:.2f} m" for (b, h) in section_set)
-
-        rebar_set = sorted({(d['summary']['rebar_sizes']['corner'],
-                             d['summary']['rebar_sizes']['face_y'],
-                             d['summary']['rebar_sizes']['face_x'])
-                            for d in column_designs.values()})
-        rebar_desc = "; ".join(
-            f"Esq. {corner} · Caras Y {face_y} · Caras X {face_x}"
-            for (corner, face_y, face_x) in rebar_set
+        fig.text((PAGE_LEFT + PAGE_RIGHT) / 2, PAGE_HEADER_Y,
+                 "REPORTE DE PÓRTICO 3D", ha='center', fontsize=20, weight='bold')
+        gamma_conc_t = gamma_conc * kN_TO_TON
+        q_losa_t = q_losa * kN_TO_TON
+        q_acab_t = q_acab * kN_TO_TON
+        q_tabiq_t = q_tabiq * kN_TO_TON
+        qv_t = [val * kN_TO_TON for val in qv]
+        span_x_desc = ", ".join(f"{val:.2f} m" for val in Lx)
+        span_y_desc = ", ".join(f"{val:.2f} m" for val in Ly)
+        level_desc = ", ".join(f"{val:.2f} m" for val in H)
+        qv_desc = ", ".join(f"{val:.3f} t/m²" for val in qv_t)
+    
+        info_header = f"Fecha: {datetime.now():%Y-%m-%d %H:%M}"
+    
+        column_sections_desc = ", ".join(
+            f"{vals['section']['b']:.2f}×{vals['section']['h']:.2f} m"
+            for vals in sorted({
+                (design['section']['b'], design['section']['h']): design
+                for design in column_designs.values()
+            }.values(), key=lambda item: (item['section']['b'] * item['section']['h'], item['section']['b']))
         )
-
-        phi_values = [d['summary']['phiPn0_ton'] for d in column_designs.values()]
-        As_values = [d['summary']['As_total'] for d in column_designs.values()]
-        rho_values = [d['summary']['rho'] for d in column_designs.values()]
-
-        phi_stats = (min(phi_values), max(phi_values)) if phi_values else None
-        As_stats = (min(As_values) * 1e4, max(As_values) * 1e4) if As_values else None
-        rho_stats = (min(rho_values) * 100.0, max(rho_values) * 100.0) if rho_values else None
-
-        total = len(column_summary_chunks)
-        for idx, chunk in enumerate(column_summary_chunks):
+        beam_sections_desc = ", ".join(
+            f"{b:.2f}×{h:.2f} m"
+            for (b, h) in sorted({(design['section']['b'], design['section']['h'])
+                                  for design in beam_design_results.values()},
+                                 key=lambda item: (item[0] * item[1], item[0]))
+        )
+        paragraph_1 = (
+            f"El pórtico 3D paramétrico (OpenSeesPy) se compone de {nx} vanos en X (∑Lx={sum(Lx):.2f} m; tramos {span_x_desc}) y "
+            f"{ny} vanos en Y (∑Ly={sum(Ly):.2f} m; tramos {span_y_desc}), distribuidos en {nz} niveles con alturas {level_desc}. "
+            f"Las columnas rectangulares adoptan secciones {column_sections_desc} y las vigas {beam_sections_desc} "
+            f"(ancho tributario en planta={beam_plan_width:.2f} m). Los apoyos base se modelan como {base_fix} (restricciones aplicadas en la base)."
+        )
+    
+        paragraph_2 = (
+            f"La losa de espesor t_losa={t_losa:.3f} m y peso específico γ={gamma_conc_t:.3f} t/m³ produce q_losa={q_losa_t:.3f} t/m². "
+            f"A ello se añaden acabados q_acab={q_acab_t:.3f} t/m², tabiquería q_tabiq={q_tabiq_t:.3f} t/m² y cargas vivas reducidas q_viva=({qv_desc}). "
+            f"Se consideran los niveles cargados {loaded_levels} para el análisis gravitacional y sísmico."
+        )
+    
+        paragraph_3 = (
+            f"El peso sísmico equivalente asciende a {total_weight_ton:.2f} t (masa={total_mass_ton:.2f} t) con ψ_live={psi_live:.2f}. "
+            f"Los parámetros del espectro E.030 son Z={Z_sismo:.2f}, U={U_importancia:.2f}, S={S_suelo:.2f}, R={R_respuesta:.2f}, Tp={Tp:.2f} s y Tl={Tl:.2f} s. "
+            f"Los modos fundamentales resultan T₁x={Tx1:.3f} s y T₁y={Ty1:.3f} s, con participaciones de masa de {mode_mass_x_pct:.1f}% y {mode_mass_y_pct:.1f}% (acumulado {mass_ratio_total_X_pct:.1f}% y {mass_ratio_total_Y_pct:.1f}%). "
+            f"Los cortantes basales son Vbx={base_shear_x_ton:.2f} t y Vby={base_shear_y_ton:.2f} t, mientras que las derivas máximas de entrepiso alcanzan {drift_x_pct:.2f}% en X y {drift_y_pct:.2f}% en Y con desplazamientos de cubierta Δtecho-X={roof_disp_x_mm:.1f} mm y Δtecho-Y={roof_disp_y_mm:.1f} mm."
+        )
+    
+        wrapped_paragraphs = [textwrap.fill(p, width=110) for p in (paragraph_1, paragraph_2, paragraph_3)]
+        info = "\n\n".join([info_header] + wrapped_paragraphs)
+        fig.text(PAGE_LEFT, PAGE_TOP - 0.06, info, ha='left', va='top', fontsize=10)
+        ax3d = fig.add_subplot(2,1,2, projection='3d')
+        ax3d.set_title('Vista 3D (general)', fontsize=12)
+        draw_frame_3d(ax3d)
+        finalize_page(pdf, fig, page_info)
+    
+        # Vistas globales (perfiles y 3D con cargas)
+        page_info = next(plan_iter)
+        fig = plt.figure(figsize=(8.27, 11.69))
+        apply_page_margins(fig)
+        gs  = fig.add_gridspec(2,2, hspace=0.35, wspace=0.25)
+        # Perfil XZ
+        axXZ = fig.add_subplot(gs[0,0])
+        axXZ.set_title('Perfil-X (proyección X–Z)', fontsize=11, weight='bold')
+        for ix in range(nx+1):
+            for iz in range(1, nz+1):
+                axXZ.plot([X[ix], X[ix]], [Z[iz-1], Z[iz]], color='k', lw=2)
+        for iz in range(1, nz+1):
+            for ix in range(nx):
+                axXZ.plot([X[ix], X[ix+1]], [Z[iz], Z[iz]], color='0.3', lw=2)
+        axXZ.set_xlim(-0.5, X[-1]+0.5); axXZ.set_ylim(-0.2, Z[-1]+0.8)
+        axXZ.set_xlabel('X [m]'); axXZ.set_ylabel('Z [m]'); axXZ.grid(True, ls=':', alpha=0.35)
+        # Perfil YZ
+        axYZ = fig.add_subplot(gs[0,1])
+        axYZ.set_title('Perfil-Y (proyección Y–Z)', fontsize=11, weight='bold')
+        for iy in range(ny+1):
+            for iz in range(1, nz+1):
+                axYZ.plot([Y[iy], Y[iy]], [Z[iz-1], Z[iz]], color='k', lw=2)
+        for iz in range(1, nz+1):
+            for iy in range(ny):
+                axYZ.plot([Y[iy], Y[iy+1]], [Z[iz], Z[iz]], color='0.3', lw=2)
+        axYZ.set_xlim(-0.5, Y[-1]+0.5); axYZ.set_ylim(-0.2, Z[-1]+0.8)
+        axYZ.set_xlabel('Y [m]'); axYZ.set_ylabel('Z [m]'); axYZ.grid(True, ls=':', alpha=0.35)
+        # 3D general
+        ax3d1 = fig.add_subplot(gs[1,0], projection='3d')
+        ax3d1.set_title('3D', fontsize=11, weight='bold')
+        draw_frame_3d(ax3d1)
+        # 3D con CARGAS aplicadas (flechas proporcionales a w)
+        ax3d2 = fig.add_subplot(gs[1,1], projection='3d')
+        draw_frame_3d_with_loads(ax3d2)
+        finalize_page(pdf, fig, page_info)
+    
+        # Plantas por nivel (una pagina por nivel)
+        for iz in range(1, nz+1):
             page_info = next(plan_iter)
-            fig = build_column_summary_page(chunk, idx, total, section_desc, rebar_desc,
-                                            phi_stats, As_stats, rho_stats)
+            zlev = Z[iz]
+            fig = plt.figure(figsize=(8.27, 11.69))
+            apply_page_margins(fig)
+            axP = fig.add_subplot(1,1,1)
+            draw_plan_level(axP, zlev)
+            fig.suptitle(f'Planta - Nivel {iz}', fontsize=14, weight='bold', y=PAGE_HEADER_Y)
+            finalize_page(pdf, fig, page_info)
+    
+        # Espectro modal (antes de diagramas de elementos)
+        page_info = next(plan_iter)
+        fig, footer = page_spectrum(modal_X, modal_Y)
+        finalize_page(pdf, fig, page_info, footer_left=footer)
+    
+        # Todas las VIGAS // X
+        for (ele, iz, iy, ix) in beamsX:
+            page_info = next(plan_iter)
+            tag = f"Viga-X (nivel {iz}, y={iy}, vano x={ix}, ele={ele})"
+            fig, footer = page_beam(ele, tag, beam_envelopes[ele])
+            finalize_page(pdf, fig, page_info, footer_left=footer)
+    
+        # Todas las VIGAS // Y
+        for (ele, iz, ix, iy) in beamsY:
+            page_info = next(plan_iter)
+            tag = f"Viga-Y (nivel {iz}, x={ix}, vano y={iy}, ele={ele})"
+            fig, footer = page_beam(ele, tag, beam_envelopes[ele])
+            finalize_page(pdf, fig, page_info, footer_left=footer)
+    
+        # Resumen de diseño de vigas
+        if beam_summary_chunks:
+            total = len(beam_summary_chunks)
+            for idx, chunk in enumerate(beam_summary_chunks):
+                page_info = next(plan_iter)
+                fig = build_beam_summary_page(chunk, idx, total)
+                finalize_page(pdf, fig, page_info)
+    
+        # Paginas detalladas de diseño de vigas (ordenadas por demanda)
+        for idx in range(0, len(ordered_beams), 2):
+            page_info = next(plan_iter)
+            batch = ordered_beams[idx:idx+2]
+            entries = [(ele, tag) for (_, ele, tag) in batch]
+            fig = build_beam_design_page(entries)
+            if fig is not None:
+                finalize_page(pdf, fig, page_info)
+    
+        # Todas las COLUMNAS
+        for (ele, ix, iy, iz) in columns:
+            page_info = next(plan_iter)
+            tag = f"(x={ix}, y={iy}, piso {iz}, ele={ele})"
+            fig, footer = page_column(ele, tag, column_envelopes[ele])
+            finalize_page(pdf, fig, page_info, footer_left=footer)
+    
+        # Resumen de diseño de columnas (Bresler)
+        if column_summary_chunks:
+            section_set = sorted({(round(design['section']['b'], 2), round(design['section']['h'], 2))
+                                  for design in column_designs.values()})
+            section_desc = ", ".join(f"{b:.2f}×{h:.2f} m" for (b, h) in section_set)
+    
+            rebar_set = sorted({(d['summary']['rebar_sizes']['corner'],
+                                 d['summary']['rebar_sizes']['face_y'],
+                                 d['summary']['rebar_sizes']['face_x'])
+                                for d in column_designs.values()})
+            rebar_desc = "; ".join(
+                f"Esq. {corner} · Caras Y {face_y} · Caras X {face_x}"
+                for (corner, face_y, face_x) in rebar_set
+            )
+    
+            phi_values = [d['summary']['phiPn0_ton'] for d in column_designs.values()]
+            As_values = [d['summary']['As_total'] for d in column_designs.values()]
+            rho_values = [d['summary']['rho'] for d in column_designs.values()]
+    
+            phi_stats = (min(phi_values), max(phi_values)) if phi_values else None
+            As_stats = (min(As_values) * 1e4, max(As_values) * 1e4) if As_values else None
+            rho_stats = (min(rho_values) * 100.0, max(rho_values) * 100.0) if rho_values else None
+    
+            total = len(column_summary_chunks)
+            for idx, chunk in enumerate(column_summary_chunks):
+                page_info = next(plan_iter)
+                fig = build_column_summary_page(chunk, idx, total, section_desc, rebar_desc,
+                                                phi_stats, As_stats, rho_stats)
+                finalize_page(pdf, fig, page_info)
+    
+        # Paginas detalladas por columna con diagramas biaxiales
+        for (ele, ix, iy, iz) in columns_sorted:
+            tag = f"(x={ix}, y={iy}, piso {iz}, ele={ele})"
+            fig1, fig2 = page_column_design(ele, tag)
+            page_info = next(plan_iter)
+            finalize_page(pdf, fig1, page_info)
+            page_info = next(plan_iter)
+            finalize_page(pdf, fig2, page_info)
+
+        if nz >= 1:
+            page_info = next(plan_iter)
+            fig = build_drift_profile_page(drift_envelope, H)
             finalize_page(pdf, fig, page_info)
 
-    # Paginas detalladas por columna con diagramas biaxiales
-    for (ele, ix, iy, iz) in columns_sorted:
-        tag = f"(x={ix}, y={iy}, piso {iz}, ele={ele})"
-        fig1, fig2 = page_column_design(ele, tag)
-        page_info = next(plan_iter)
-        finalize_page(pdf, fig1, page_info)
-        page_info = next(plan_iter)
-        finalize_page(pdf, fig2, page_info)
-
-try:
-    extra_info = next(plan_iter)
-    raise RuntimeError(f'Sobraron entradas en el plan de páginas: {extra_info}')
-except StopIteration:
-    pass
-
-print(f"PDF generado: {PDF_NAME}")
-print(f"Modal X: T1={Tx1:.3f}s, masa mod={mode_mass_x_pct:.1f}%, masa acum={mass_ratio_total_X_pct:.1f}%, Vb={base_shear_x_ton:.2f} t")
-print(f"Modal Y: T1={Ty1:.3f}s, masa mod={mode_mass_y_pct:.1f}%, masa acum={mass_ratio_total_Y_pct:.1f}%, Vb={base_shear_y_ton:.2f} t")
+    try:
+        extra_info = next(plan_iter)
+        raise RuntimeError(f'Sobraron entradas en el plan de páginas: {extra_info}')
+    except StopIteration:
+        pass
+    
+    print(f"PDF generado: {PDF_NAME}")
+    print(f"Modal X: T1={Tx1:.3f}s, masa mod={mode_mass_x_pct:.1f}%, masa acum={mass_ratio_total_X_pct:.1f}%, Vb={base_shear_x_ton:.2f} t")
+    print(f"Modal Y: T1={Ty1:.3f}s, masa mod={mode_mass_y_pct:.1f}%, masa acum={mass_ratio_total_Y_pct:.1f}%, Vb={base_shear_y_ton:.2f} t")
